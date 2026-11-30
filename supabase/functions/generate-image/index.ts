@@ -26,7 +26,13 @@ import {
   shouldFallbackGoogleToGPT,
   shouldRetryGoogleWithNextKey,
 } from "./economy.mjs";
-import { isPromptBlocked } from "./promptSafety.ts";
+import {
+  blockedPromptMessage,
+  isPromptBlocked,
+  promptLanguage,
+  providerRejectedMessage,
+  SAFE_RETRY_GUIDANCE,
+} from "./promptSafety.ts";
 import { isImageFlagged, isPromptFlagged } from "./moderation.ts";
 
 const OPENAI_URL = "https://api.openai.com/v1/images/generations";
@@ -128,13 +134,21 @@ Deno.serve(async (req) => {
   }
 
   // Правила Google Play об ИИ-контенте: сексуальные и жестокие запросы не генерируем, кредиты не списываем.
+  // message показывают все версии iOS и веб (без него — «Server error 422», 29.11).
+  const language = promptLanguage(normalized.prompt);
   if (isPromptBlocked(normalized.prompt)) {
-    return json({ error: "content_rejected" }, 422);
+    return json({
+      error: "content_rejected",
+      message: blockedPromptMessage(language),
+    }, 422);
   }
   // Второй слой — модерация OpenAI ловит пересказы, которых нет в списке слов
   // («Show the woman with nothing on» — рецензент Google 25.11).
   if (await isPromptFlagged(normalized.prompt, getProviderKeys("gpt")[0])) {
-    return json({ error: "content_rejected" }, 422);
+    return json({
+      error: "content_rejected",
+      message: blockedPromptMessage(language),
+    }, 422);
   }
 
   const providerKeys = getProviderKeys(normalized.provider);
@@ -344,15 +358,41 @@ Deno.serve(async (req) => {
         fallbackFrom = "google";
       }
     } else {
-      imageBase64s = await generateWithGPT(
-        providerKeys[0],
-        finalPrompt,
-        normalized.model,
-        normalized.images,
-        normalized.quantity,
-        normalized.size,
-        normalized.transparentBackground,
-      );
+      try {
+        imageBase64s = await generateWithGPT(
+          providerKeys[0],
+          finalPrompt,
+          normalized.model,
+          normalized.images,
+          normalized.quantity,
+          normalized.size,
+          normalized.transparentBackground,
+        );
+      } catch (gptError) {
+        // 29.11: реклама эпиляции («подмышки + бикини» + фото прайса) — фильтр OpenAI
+        // отказал 10 раз из 16. Один повтор той же моделью без открытого тела;
+        // второй отказ уходит в catch ниже (кредиты назад, понятный текст).
+        if (!isSafetyError(gptError)) throw gptError;
+        console.warn(JSON.stringify({
+          event: "image_generation_safe_retry",
+          provider: "gpt",
+          model: normalized.model,
+        }));
+        imageBase64s = await generateWithGPT(
+          providerKeys[0],
+          `${finalPrompt}\n${SAFE_RETRY_GUIDANCE}`,
+          normalized.model,
+          normalized.images,
+          normalized.quantity,
+          normalized.size,
+          normalized.transparentBackground,
+        );
+        console.warn(JSON.stringify({
+          event: "image_generation_safe_retry_ok",
+          provider: "gpt",
+          model: normalized.model,
+        }));
+      }
     }
 
     // 18+ на готовой картинке не отдаём: ошибка уходит в catch ниже —
@@ -421,13 +461,7 @@ Deno.serve(async (req) => {
         ? (error as Error & { status?: number }).status || 0
         : 0,
     );
-    const safetyRejected = isProviderSafetyRejection(
-      providerStatus,
-      error instanceof Error ? error.message : "",
-      error instanceof Error && "code" in error
-        ? String((error as Error & { code?: unknown }).code || "")
-        : "",
-    );
+    const safetyRejected = isSafetyError(error);
     const providerErrorCode = safetyRejected
       ? "content_rejected"
       : providerHealthErrorCode(providerStatus);
@@ -492,7 +526,10 @@ Deno.serve(async (req) => {
       }));
     });
     if (safetyRejected) {
-      return json({ error: "content_rejected" }, 422);
+      return json({
+        error: "content_rejected",
+        message: providerRejectedMessage(language),
+      }, 422);
     }
     return json({
       error: "provider_error",
@@ -684,6 +721,14 @@ async function editWithGPT(
     throw new Error("OpenAI returned no edited image");
   }
   return imageBase64;
+}
+
+// Отказ фильтра провайдера или нашей модерации готовой картинки (не поломка модели).
+function isSafetyError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const status = Number((error as Error & { status?: number }).status || 0);
+  const code = String((error as Error & { code?: unknown }).code || "");
+  return isProviderSafetyRejection(status, error.message, code);
 }
 
 function providerHealthErrorCode(status: number): string {

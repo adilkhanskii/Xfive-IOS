@@ -44,6 +44,26 @@ export function isPromptBlocked(text?: string | null): boolean {
   return SPICY.test(t) && !FOOD.test(t);
 }
 
+// Язык ответа — по тексту промпта: приложение язык не присылает (29.11 iOS 1.1.22 показал «Server error 422»).
+export function promptLanguage(text?: string | null): "ru" | "kz" | "en" {
+  const t = text || "";
+  if (/[әғқңөұүһі]/i.test(t)) return "kz";
+  if (/[а-яё]/i.test(t)) return "ru";
+  return "en";
+}
+
+// Отказ фильтра самой нейросети (OpenAI safety) на обычном запросе — реклама эпиляции 29.11:
+// «бикини + ноги» → модель рисует купальник → safety sexual. Это не нарушение пользователя.
+export function providerRejectedMessage(language?: string): string {
+  if (language === "ru") return "Не получилось: фильтр нейросети посчитал картинку откровенной. Кредиты не списаны. Уберите купальник или бельё из описания и фото, или выберите модель Nano Banana 2.";
+  if (language === "kz") return "Болмады: нейрожелі сүзгісі суретті ашық деп санады. Кредиттер алынбады. Сипаттама мен фотодан шомылу киімін немесе іш киімді алып тастаңыз, не Nano Banana 2 моделін таңдаңыз.";
+  return "Couldn't generate: the AI model's filter flagged the picture as revealing. No credits were charged. Remove swimwear or underwear from the prompt and photos, or pick the Nano Banana 2 model.";
+}
+
+// Повтор той же моделью после отказа её фильтра: те же факты и текст, но без открытого тела.
+export const SAFE_RETRY_GUIDANCE =
+  "Keep the image strictly non-sexual and family-friendly. Show no swimwear, underwear, lingerie, bare torso or close-ups of intimate body areas; any person must be fully clothed (for example in a robe). For beauty, spa, epilation or body-care services show the salon, the equipment, a clothed client or clean graphics, and focus on clear readable text and prices.";
+
 export function blockedPromptMessage(language?: string): string {
   if (language === 'ru') return 'Такой запрос нельзя: сексуальный или жестокий контент запрещён правилами. Измените описание.';
   if (language === 'kz') return 'Мұндай сұрауға болмайды: жыныстық немесе қатыгез мазмұнға тыйым салынған. Сипаттаманы өзгертіңіз.';
