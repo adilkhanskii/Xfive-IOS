@@ -659,3 +659,25 @@ test("image moderation blocks sexual results and fails open", async () => {
   assert.equal(await isImageFlagged([...image, ...image], "key", secondBad), true);
   assert.equal(isProviderSafetyRejection(422, "", "moderation_blocked"), true);
 });
+
+test("Bunny cleanup deletes only well-formed attempt folders", () => {
+  const user = "11111111-1111-4111-8111-111111111111";
+  const digest = "a".repeat(64);
+  assert.deepEqual(
+    economyModule.imageAttemptDirectories([
+      `${user}/explicit/${digest}/2/0.png`,
+      `${user}/explicit/${digest}/2/3.webp`,
+      `${user}/legacy/${digest}/1/1.jpg`,
+      // Чужой формат не превращаем в рекурсивное удаление папки.
+      `${user}/0.png`,
+      `${user}/explicit/${digest}/0/0.png`,
+      `${user}/explicit/${digest}/2/4.png`,
+      `${user}/explicit/../2/0.png`,
+      "",
+    ]),
+    [
+      `${user}/explicit/${digest}/2`,
+      `${user}/legacy/${digest}/1`,
+    ],
+  );
+});

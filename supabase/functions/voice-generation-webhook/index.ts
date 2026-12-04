@@ -4,12 +4,15 @@
 import { VoiceGenerationBackend } from "../generate-voice/backend.mjs";
 import { createVoiceWebhookHandler } from "./handler.mjs";
 import { getFalJwks, verifyFalWebhookSignature } from "./webhook-signature.mjs";
+import { readGenerationStorage } from "../_shared/generation-storage.mjs";
 
 const supabaseURL = requiredEnvironment("SUPABASE_URL");
 const serviceRoleKey = requiredEnvironment("SUPABASE_SERVICE_ROLE_KEY");
 const backend = new VoiceGenerationBackend({
   supabaseURL,
   serviceRoleKey,
+  generationStorage: () =>
+    readGenerationStorage((name: string) => Deno.env.get(name)),
 });
 
 Deno.serve(createVoiceWebhookHandler({
@@ -35,8 +38,14 @@ Deno.serve(createVoiceWebhookHandler({
       attempt: number;
     },
   ) => backend.storeAudio(parameters),
-  completeByProvider: (parameters: Record<string, unknown>) =>
-    backend.rpc("complete_voice_generation_by_provider", parameters),
+  completeByProvider: async (parameters: Record<string, unknown>) => {
+    const outcome = await backend.rpc(
+      "complete_voice_generation_by_provider",
+      parameters,
+    );
+    await backend.promoteCompletedResult(parameters, outcome);
+    return outcome;
+  },
   getByProvider: (parameters: Record<string, unknown>) =>
     backend.rpc("get_voice_generation_by_provider", parameters),
   failByProvider: (parameters: Record<string, unknown>) =>

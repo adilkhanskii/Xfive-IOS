@@ -4,15 +4,39 @@ import {
   validateMP3Bytes,
   voiceAudioObjectPath,
 } from "./storage.mjs";
+import {
+  bunnyAliasFor,
+  deleteBunnyObjects,
+  downloadBunnyObject,
+  promoteAssetsToBunny,
+  readGenerationStorage,
+  shouldFallBackToBunny,
+  signBunnyObjectURL,
+  statBunnyObject,
+  uploadBunnyObject,
+} from "../_shared/generation-storage.mjs";
 
 const RESULT_BUCKET = "voice-generation-results";
 const SIGNED_URL_TTL_SECONDS = 60 * 60;
+const NO_BUNNY = readGenerationStorage(() => "");
+const COMPLETED_STATUSES = new Set([
+  "completed",
+  "already_completed",
+  "succeeded",
+]);
 
 export class VoiceGenerationBackend {
-  constructor({ supabaseURL, serviceRoleKey, fetchImpl = fetch }) {
+  constructor({
+    supabaseURL,
+    serviceRoleKey,
+    fetchImpl = fetch,
+    // Функция: флаг GENERATION_STORAGE и секреты Bunny читаем при каждом вызове.
+    generationStorage = () => NO_BUNNY,
+  }) {
     this.supabaseURL = String(supabaseURL || "").replace(/\/+$/, "");
     this.serviceRoleKey = String(serviceRoleKey || "").trim();
     this.fetchImpl = fetchImpl;
+    this.generationStorage = generationStorage;
     if (!/^https:\/\//i.test(this.supabaseURL) || !this.serviceRoleKey) {
       throw new Error("voice_backend_not_configured");
     }
@@ -70,6 +94,16 @@ export class VoiceGenerationBackend {
       requestKey,
       attempt,
     });
+    const storage = this.generationStorage();
+    if (storage.writesToBunny(RESULT_BUCKET) && storage.bunny) {
+      await this.#storeInBunny(storage.bunny, path, audio);
+      return {
+        path,
+        mimeType: audio.mimeType,
+        sha256: audio.sha256,
+        storage: "bunny",
+      };
+    }
     const upload = await this.fetchImpl(
       `${this.supabaseURL}/storage/v1/object/${RESULT_BUCKET}/${
         encodeStoragePath(path)
@@ -103,6 +137,24 @@ export class VoiceGenerationBackend {
 
   async deleteAudio(path) {
     if (!path) return;
+    const storage = this.generationStorage();
+    let bunnyError = null;
+    if (storage.bunny) {
+      // Файл мог лечь в Bunny — удаляем и там (404 = уже нет).
+      await deleteBunnyObjects({
+        config: storage.bunny,
+        bucket: RESULT_BUCKET,
+        paths: [path],
+        fetchImpl: this.fetchImpl,
+      }).catch((error) => {
+        bunnyError = error;
+      });
+    }
+    await this.#deleteFromSupabase(path);
+    if (bunnyError) throw bunnyError;
+  }
+
+  async #deleteFromSupabase(path) {
     const response = await this.fetchImpl(
       `${this.supabaseURL}/storage/v1/object/${RESULT_BUCKET}`,
       {
@@ -117,6 +169,74 @@ export class VoiceGenerationBackend {
     if (!response.ok) {
       throw new Error(`voice_result_cleanup_failed_${response.status}`);
     }
+  }
+
+  /**
+   * Подпись готовой озвучки. С настроенным Bunny сперва смотрим строку галереи:
+   * метка bunny- значит, что файл в Bunny. Без Bunny — ровно как раньше.
+   * @param {string} path
+   */
+  async signStoredAudio(path) {
+    const storage = this.generationStorage();
+    if (storage.bunny) {
+      const asset = await this.rpc("generated_asset_by_object_service", {
+        p_bucket_id: bunnyAliasFor(RESULT_BUCKET),
+        p_object_path: path,
+      }).catch(() => null);
+      if (asset?.status === "found") return await this.#signBunny(path);
+    }
+    return await this.signAudio(path);
+  }
+
+  /**
+   * Строка галереи для файла: сначала с меткой bunny-, потом с бакетом Supabase.
+   * @param {string} path
+   */
+  async assetForObject(path) {
+    const buckets = this.generationStorage().bunny
+      ? [bunnyAliasFor(RESULT_BUCKET), RESULT_BUCKET]
+      : [RESULT_BUCKET];
+    let asset = null;
+    for (const bucket of buckets) {
+      asset = await this.rpc("generated_asset_by_object_service", {
+        p_bucket_id: bucket,
+        p_object_path: path,
+      });
+      if (asset?.status === "found") return asset;
+    }
+    return asset;
+  }
+
+  /**
+   * После завершения триггер создал строку галереи с бакетом Supabase;
+   * если файл писали в Bunny — ставим метку bunny-. Сбой только логируем:
+   * подпись всё равно найдёт файл в Bunny.
+   * @param {Record<string, unknown>} parameters
+   * @param {Record<string, unknown> | null} outcome
+   */
+  async promoteCompletedResult(parameters, outcome) {
+    const storage = this.generationStorage();
+    const manifest = parameters?.p_result_manifest;
+    const path = String(manifest?.object?.path || "");
+    if (
+      !storage.writesToBunny(RESULT_BUCKET) || !path ||
+      !COMPLETED_STATUSES.has(String(outcome?.status || ""))
+    ) {
+      return;
+    }
+    await promoteAssetsToBunny({
+      supabaseURL: this.supabaseURL,
+      serviceRoleKey: this.serviceRoleKey,
+      userID: String(parameters?.p_user_id || ""),
+      bucket: RESULT_BUCKET,
+      paths: [path],
+      fetchImpl: this.fetchImpl,
+    }).catch((error) => {
+      console.error(JSON.stringify({
+        event: "voice_generation_asset_promote_failed",
+        reason: error instanceof Error ? error.message : "unknown",
+      }));
+    });
   }
 
   async signAudio(path) {
@@ -135,6 +255,16 @@ export class VoiceGenerationBackend {
     );
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) {
+      // Файла нет в Supabase — он уже в Bunny, метку ещё не переставили.
+      if (
+        shouldFallBackToBunny(
+          response.status,
+          RESULT_BUCKET,
+          this.generationStorage(),
+        )
+      ) {
+        return await this.#signBunny(path);
+      }
       throw new Error(`voice_result_sign_failed_${response.status}`);
     }
     const signedPath = String(payload?.signedURL || payload?.signedUrl || "");
@@ -151,6 +281,52 @@ export class VoiceGenerationBackend {
         Date.now() + SIGNED_URL_TTL_SECONDS * 1_000,
       ).toISOString(),
     };
+  }
+
+  // Bunny перезаписывает файл молча, поэтому сначала проверяем, не положил ли
+  // его уже параллельный вебхук: тот же файл — ок, другой — отказ, как с 409.
+  async #storeInBunny(config, path, audio) {
+    const existing = await statBunnyObject({
+      config,
+      bucket: RESULT_BUCKET,
+      path,
+      fetchImpl: this.fetchImpl,
+    });
+    if (!existing) {
+      await uploadBunnyObject({
+        config,
+        bucket: RESULT_BUCKET,
+        path,
+        bytes: audio.bytes,
+        sha256: audio.sha256,
+        fetchImpl: this.fetchImpl,
+      });
+      return;
+    }
+    let sha256 = existing.sha256;
+    if (!sha256) {
+      const response = await downloadBunnyObject({
+        config,
+        bucket: RESULT_BUCKET,
+        path,
+        fetchImpl: this.fetchImpl,
+      });
+      sha256 = (await readBoundedMP3Response(response)).sha256;
+    }
+    if (sha256 !== audio.sha256) {
+      throw new Error("voice_result_existing_object_conflict");
+    }
+  }
+
+  async #signBunny(path) {
+    const storage = this.generationStorage();
+    if (!storage.bunny) throw new Error("voice_result_bunny_not_configured");
+    return await signBunnyObjectURL({
+      config: storage.bunny,
+      bucket: RESULT_BUCKET,
+      path,
+      expiresIn: SIGNED_URL_TTL_SECONDS,
+    });
   }
 
   async #downloadStored(path) {

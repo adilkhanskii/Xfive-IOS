@@ -6,6 +6,9 @@
 //   SUPABASE_URL
 //   SUPABASE_ANON_KEY
 //   SUPABASE_SERVICE_ROLE_KEY
+// Optional (results in Bunny Storage, see _shared/generation-storage.mjs):
+//   GENERATION_STORAGE=bunny, BUNNY_STORAGE_ZONE, BUNNY_STORAGE_KEY,
+//   BUNNY_STORAGE_HOST, BUNNY_STORAGE_CDN_HOST, BUNNY_STORAGE_TOKEN_KEY
 
 import {
   buildFinalPrompt,
@@ -18,6 +21,7 @@ import {
   GenerationRequestError,
   googleResponseFormat,
   hasUsableGenerationProvider,
+  imageAttemptDirectories,
   isProviderSafetyRejection,
   normalizeGenerationRequest,
   normalizeProviderKeys,
@@ -34,6 +38,15 @@ import {
   SAFE_RETRY_GUIDANCE,
 } from "./promptSafety.ts";
 import { isImageFlagged, isPromptFlagged } from "./moderation.ts";
+import {
+  bunnyAliasFor,
+  deleteBunnyObjects,
+  promoteAssetsToBunny,
+  readGenerationStorage,
+  shouldFallBackToBunny,
+  signBunnyObjectURL,
+  uploadBunnyObject,
+} from "../_shared/generation-storage.mjs";
 
 const OPENAI_URL = "https://api.openai.com/v1/images/generations";
 const OPENAI_EDIT_URL = "https://api.openai.com/v1/images/edits";
@@ -73,6 +86,7 @@ type ProviderPayload = {
   data?: Array<{ b64_json?: string }>;
   [key: string]: unknown;
 };
+type GenerationStorage = ReturnType<typeof readGenerationStorage>;
 
 class GenerationCompletionUncertainError extends Error {
   constructor() {
@@ -171,6 +185,16 @@ Deno.serve(async (req) => {
     }, 503);
   }
 
+  // GENERATION_STORAGE=bunny: новые картинки пишем в Bunny Storage.
+  // Без флага и секретов всё идёт по-старому, через Supabase Storage.
+  const storage = readGenerationStorage((name) => Deno.env.get(name));
+  const resultsInBunny = storage.writesToBunny(RESULT_BUCKET);
+  if (storage.misconfigured) {
+    console.error(JSON.stringify({
+      event: "generation_storage_bunny_misconfigured",
+    }));
+  }
+
   const claimToken = createClaimToken();
   const claimParameters = {
     p_user_id: user.id,
@@ -224,11 +248,15 @@ Deno.serve(async (req) => {
       if (!claim.result_manifest) {
         throw new Error("generation_result_manifest_missing");
       }
-      const replay = await readGenerationResult(claim.result_manifest);
+      const replay = await readGenerationResult(
+        claim.result_manifest,
+        storage,
+      );
       const assetIds = await decorateGenerationAssets(
         user.id,
         claim.result_manifest.objects,
         normalized,
+        storage,
       );
       return json(buildGenerationResponse({
         normalized,
@@ -266,7 +294,7 @@ Deno.serve(async (req) => {
     ),
   ];
   if (oldResultObjects.length) {
-    await deleteGenerationObjects(oldResultObjects).catch((error) => {
+    await deleteGenerationObjects(oldResultObjects, storage).catch((error) => {
       console.error(JSON.stringify({
         event: "image_generation_old_result_cleanup_failed",
         request_key: identity.requestKey,
@@ -418,6 +446,7 @@ Deno.serve(async (req) => {
       claimAttempt,
       imageBase64s,
       uploadedObjects,
+      resultsInBunny ? storage : null,
     );
     resultManifest = buildGenerationResultManifest({
       provider: responseProvider,
@@ -516,15 +545,17 @@ Deno.serve(async (req) => {
         durable_status: recoveryState?.status || "unknown",
       }));
     }
-    await deleteGenerationObjects(uploadedObjects).catch((cleanupError) => {
-      console.error(JSON.stringify({
-        event: "image_generation_failed_result_cleanup_failed",
-        request_key: identity.requestKey,
-        reason: cleanupError instanceof Error
-          ? cleanupError.message
-          : "unknown",
-      }));
-    });
+    await deleteGenerationObjects(uploadedObjects, storage).catch(
+      (cleanupError) => {
+        console.error(JSON.stringify({
+          event: "image_generation_failed_result_cleanup_failed",
+          request_key: identity.requestKey,
+          reason: cleanupError instanceof Error
+            ? cleanupError.message
+            : "unknown",
+        }));
+      },
+    );
     if (safetyRejected) {
       return json({
         error: "content_rejected",
@@ -547,11 +578,22 @@ Deno.serve(async (req) => {
   let assetIds: string[] = [];
   try {
     if (!resultManifest) throw new Error("generation_result_manifest_missing");
-    imageUrls = await createSignedGenerationUrls(resultManifest.objects);
+    // Триггер завершения создал строки галереи с бакетом Supabase — переводим
+    // их на метку bunny-. Сбой не страшен: читатели найдут файл в Bunny сами.
+    const assetBucket = resultsInBunny
+      ? await promoteGenerationAssets(user.id, resultManifest.objects)
+      : RESULT_BUCKET;
+    imageUrls = await createSignedGenerationUrls(
+      resultManifest.objects,
+      storage,
+      resultsInBunny,
+    );
     assetIds = await decorateGenerationAssets(
       user.id,
       resultManifest.objects,
       normalized,
+      storage,
+      assetBucket,
     );
   } catch (error) {
     console.error(JSON.stringify({
@@ -577,19 +619,57 @@ async function decorateGenerationAssets(
   userId: string,
   objects: GenerationResultObject[],
   normalized: NormalizedGenerationRequest,
+  storage: GenerationStorage,
+  bucketId?: string,
 ): Promise<string[]> {
-  const result = await callServiceRpc("decorate_generated_assets", {
-    p_user_id: userId,
-    p_bucket_id: RESULT_BUCKET,
-    p_object_paths: objects.map((object) => object.path),
-    p_category: normalized.category.id,
-    p_title: normalized.prompt,
-    p_metadata: {
-      size: normalized.size.id,
-      transparent_background: normalized.transparentBackground,
-    },
-  }).catch(() => null);
-  return Array.isArray(result?.asset_ids) ? result.asset_ids.map(String) : [];
+  // Повтор запроса не знает, где строка: с меткой bunny- или ещё с бакетом
+  // Supabase. Без настроенного Bunny — один вызов, как раньше.
+  const buckets = bucketId
+    ? [bucketId]
+    : storage.bunny
+    ? [bunnyAliasFor(RESULT_BUCKET), RESULT_BUCKET]
+    : [RESULT_BUCKET];
+  for (const bucket of buckets) {
+    const result = await callServiceRpc("decorate_generated_assets", {
+      p_user_id: userId,
+      p_bucket_id: bucket,
+      p_object_paths: objects.map((object) => object.path),
+      p_category: normalized.category.id,
+      p_title: normalized.prompt,
+      p_metadata: {
+        size: normalized.size.id,
+        transparent_background: normalized.transparentBackground,
+      },
+    }).catch(() => null);
+    const assetIds = Array.isArray(result?.asset_ids)
+      ? result.asset_ids.map(String)
+      : [];
+    if (assetIds.length) return assetIds;
+  }
+  return [];
+}
+
+async function promoteGenerationAssets(
+  userId: string,
+  objects: GenerationResultObject[],
+): Promise<string> {
+  try {
+    const config = getStorageConfig();
+    await promoteAssetsToBunny({
+      supabaseURL: config.url,
+      serviceRoleKey: config.serviceKey,
+      userID: userId,
+      bucket: RESULT_BUCKET,
+      paths: objects.map((object) => object.path),
+    });
+    return bunnyAliasFor(RESULT_BUCKET);
+  } catch (error) {
+    console.error(JSON.stringify({
+      event: "image_generation_asset_promote_failed",
+      reason: error instanceof Error ? error.message : "unknown",
+    }));
+    return RESULT_BUCKET;
+  }
 }
 
 function getProviderKeys(provider: string): string[] {
@@ -1000,6 +1080,7 @@ async function storeGenerationResults(
   attempt: number,
   imageBase64s: string[],
   uploadedObjects: GenerationResultObject[],
+  bunnyStorage: GenerationStorage | null,
 ): Promise<void> {
   const [, requestDigest = "invalid"] = requestKey.split(":", 2);
   const requestKind = requestKey.startsWith("legacy:") ? "legacy" : "explicit";
@@ -1022,7 +1103,18 @@ async function storeGenerationResults(
       mimeType: format.mimeType,
       sha256: await sha256Bytes(bytes),
     };
-    await uploadGenerationObject(object, bytes);
+    if (bunnyStorage?.bunny) {
+      // Тот же путь, но в зоне Bunny: <зона>/image-generation-results/<путь>.
+      await uploadBunnyObject({
+        config: bunnyStorage.bunny,
+        bucket: RESULT_BUCKET,
+        path,
+        bytes,
+        sha256: object.sha256,
+      });
+    } else {
+      await uploadGenerationObject(object, bytes);
+    }
     uploadedObjects.push(object);
   }
 }
@@ -1055,6 +1147,7 @@ async function uploadGenerationObject(
 
 async function deleteGenerationObjects(
   objects: Array<{ path: string }>,
+  storage: GenerationStorage,
 ): Promise<void> {
   const prefixes = [
     ...new Set(
@@ -1064,6 +1157,27 @@ async function deleteGenerationObjects(
     ),
   ];
   if (prefixes.length === 0) return;
+  if (!storage.bunny) {
+    await deleteSupabaseGenerationObjects(prefixes);
+    return;
+  }
+  // Старые попытки могли лечь и в Supabase (до флага), и в Bunny — чистим оба.
+  const outcomes = await Promise.allSettled([
+    deleteSupabaseGenerationObjects(prefixes),
+    deleteBunnyObjects({
+      config: storage.bunny,
+      bucket: RESULT_BUCKET,
+      paths: imageAttemptDirectories(prefixes),
+      directories: true,
+    }),
+  ]);
+  const failed = outcomes.find((outcome) => outcome.status === "rejected");
+  if (failed && failed.status === "rejected") throw failed.reason;
+}
+
+async function deleteSupabaseGenerationObjects(
+  prefixes: string[],
+): Promise<void> {
   const config = getStorageConfig();
   const response = await fetch(
     `${config.url}/storage/v1/object/${RESULT_BUCKET}`,
@@ -1112,8 +1226,11 @@ function buildPriorAttemptCleanupCandidates(
 
 async function createSignedGenerationUrls(
   objects: GenerationResultObject[],
+  storage: GenerationStorage,
+  inBunny = false,
 ): Promise<string[]> {
   return await Promise.all(objects.map(async (object) => {
+    if (inBunny) return await signBunnyGenerationUrl(storage, object.path);
     const config = getStorageConfig();
     const response = await fetch(
       `${config.url}/storage/v1/object/sign/${RESULT_BUCKET}/${
@@ -1131,6 +1248,10 @@ async function createSignedGenerationUrls(
     );
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) {
+      // Файла нет в Supabase: он мог уже уехать в Bunny (новый или перенесённый).
+      if (shouldFallBackToBunny(response.status, RESULT_BUCKET, storage)) {
+        return await signBunnyGenerationUrl(storage, object.path);
+      }
       throw new Error(`generation_result_sign_failed_${response.status}`);
     }
     const signedPath = String(payload?.signedURL || payload?.signedUrl || "");
@@ -1143,8 +1264,23 @@ async function createSignedGenerationUrls(
   }));
 }
 
+async function signBunnyGenerationUrl(
+  storage: GenerationStorage,
+  path: string,
+): Promise<string> {
+  if (!storage.bunny) throw new Error("generation_storage_not_configured");
+  const signed = await signBunnyObjectURL({
+    config: storage.bunny,
+    bucket: RESULT_BUCKET,
+    path,
+    expiresIn: SIGNED_URL_TTL_SECONDS,
+  });
+  return signed.signedURL;
+}
+
 async function readGenerationResult(
   manifest: GenerationResultManifest,
+  storage: GenerationStorage,
 ): Promise<{
   imageBase64s: string[];
   imageUrls: string[];
@@ -1153,28 +1289,62 @@ async function readGenerationResult(
   if (objects.length === 0 || objects.length > 4) {
     throw new Error("generation_result_manifest_invalid");
   }
-  const imageUrls = await createSignedGenerationUrls(objects);
-  const imageBase64s = await Promise.all(
-    imageUrls.map(async (imageUrl, index) => {
-      const response = await fetch(imageUrl, { cache: "no-store" });
-      if (!response.ok) {
-        throw new Error(`generation_result_download_failed_${response.status}`);
+  if (!storage.bunny) {
+    const imageUrls = await createSignedGenerationUrls(objects, storage);
+    const imageBase64s = await Promise.all(
+      imageUrls.map((imageUrl, index) =>
+        downloadGenerationImage(imageUrl, objects[index])
+      ),
+    );
+    return { imageBase64s, imageUrls };
+  }
+  // Bunny настроен: файл повтора может быть и в Bunny, и ещё в Supabase.
+  // Пробуем оба места; sha256 из манифеста гарантирует, что это тот же файл.
+  const order = storage.writesToBunny(RESULT_BUCKET)
+    ? [true, false]
+    : [false, true];
+  const results = await Promise.all(objects.map(async (object) => {
+    let lastError: unknown = null;
+    for (const inBunny of order) {
+      try {
+        const [imageUrl] = await createSignedGenerationUrls(
+          [object],
+          storage,
+          inBunny,
+        );
+        const imageBase64 = await downloadGenerationImage(imageUrl, object);
+        return { imageUrl, imageBase64 };
+      } catch (error) {
+        lastError = error;
       }
-      const bytes = new Uint8Array(await response.arrayBuffer());
-      const object = objects[index];
-      if (await sha256Bytes(bytes) !== object.sha256) {
-        throw new Error("generation_result_hash_mismatch");
-      }
-      const imageBase64 = bytesToBase64(bytes);
-      if (
-        detectGeneratedImageFormat(imageBase64).mimeType !== object.mimeType
-      ) {
-        throw new Error("generation_result_mime_mismatch");
-      }
-      return imageBase64;
-    }),
-  );
-  return { imageBase64s, imageUrls };
+    }
+    throw lastError instanceof Error
+      ? lastError
+      : new Error("generation_result_download_failed");
+  }));
+  return {
+    imageBase64s: results.map((result) => result.imageBase64),
+    imageUrls: results.map((result) => result.imageUrl),
+  };
+}
+
+async function downloadGenerationImage(
+  imageUrl: string,
+  object: GenerationResultObject,
+): Promise<string> {
+  const response = await fetch(imageUrl, { cache: "no-store" });
+  if (!response.ok) {
+    throw new Error(`generation_result_download_failed_${response.status}`);
+  }
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  if (await sha256Bytes(bytes) !== object.sha256) {
+    throw new Error("generation_result_hash_mismatch");
+  }
+  const imageBase64 = bytesToBase64(bytes);
+  if (detectGeneratedImageFormat(imageBase64).mimeType !== object.mimeType) {
+    throw new Error("generation_result_mime_mismatch");
+  }
+  return imageBase64;
 }
 
 function getStorageConfig(): { url: string; serviceKey: string } {

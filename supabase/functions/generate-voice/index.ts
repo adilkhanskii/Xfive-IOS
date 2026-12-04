@@ -19,6 +19,7 @@ import {
   VoiceSampleStorage,
 } from "../_shared/voice-sleep.mjs";
 import { ElevenLabsVoiceProviderError } from "./elevenlabs-provider.mjs";
+import { readGenerationStorage } from "../_shared/generation-storage.mjs";
 
 const supabaseURL = requiredEnvironment("SUPABASE_URL");
 const anonKey = requiredEnvironment("SUPABASE_ANON_KEY");
@@ -29,6 +30,8 @@ const elevenLabsKey = Deno.env.get("ELEVENLABS_API_KEY") || "";
 const backend = new VoiceGenerationBackend({
   supabaseURL,
   serviceRoleKey,
+  generationStorage: () =>
+    readGenerationStorage((name: string) => Deno.env.get(name)),
 });
 const provider = falKey.trim()
   ? new FalVoiceQueueProvider({ apiKey: falKey })
@@ -135,8 +138,14 @@ Deno.serve(createGenerateVoiceHandler({
       attempt: number;
     },
   ) => backend.storeAudio(parameters),
-  completeByProvider: (parameters: Record<string, unknown>) =>
-    backend.rpc("complete_voice_generation_by_provider", parameters),
+  completeByProvider: async (parameters: Record<string, unknown>) => {
+    const outcome = await backend.rpc(
+      "complete_voice_generation_by_provider",
+      parameters,
+    );
+    await backend.promoteCompletedResult(parameters, outcome);
+    return outcome;
+  },
   getByProvider: (parameters: Record<string, unknown>) =>
     backend.rpc("get_voice_generation_by_provider", parameters),
   failByProvider: (parameters: Record<string, unknown>) =>
@@ -144,12 +153,9 @@ Deno.serve(createGenerateVoiceHandler({
   failGeneration: (parameters: Record<string, unknown>) =>
     backend.rpc("fail_voice_generation_request", parameters),
   deleteAudio: (path: string) => backend.deleteAudio(path),
-  signAudio: (path: string) => backend.signAudio(path),
+  signAudio: (path: string) => backend.signStoredAudio(path),
   assetForObject: (_userID: string, path: string) =>
-    backend.rpc("generated_asset_by_object_service", {
-      p_bucket_id: "voice-generation-results",
-      p_object_path: path,
-    }),
+    backend.assetForObject(path),
   recordProviderHealth: (
     success: boolean,
     errorCode: string | null = null,

@@ -4,9 +4,16 @@ import {
   VIDEO_RESULT_SIGNED_URL_TTL_SECONDS,
   VIDEO_START_IMAGE_SIGNED_URL_TTL_SECONDS,
 } from "./contract.mjs";
+import {
+  readGenerationStorage,
+  shouldFallBackToBunny,
+  signBunnyObjectURL,
+  uploadBunnyObject,
+} from "../_shared/generation-storage.mjs";
 
 const INPUT_BUCKET = "video-generation-inputs";
 const RESULT_BUCKET = "video-generation-results";
+const NO_BUNNY = readGenerationStorage(() => "");
 
 export class VideoStorage {
   constructor({
@@ -14,6 +21,8 @@ export class VideoStorage {
     serviceKey,
     fetchImpl = fetch,
     now = () => new Date(),
+    // Функция, а не значение: флаг и секреты читаем при каждом вызове.
+    generationStorage = () => NO_BUNNY,
   }) {
     if (!supabaseUrl || !serviceKey) {
       throw new Error("video_storage_not_configured");
@@ -22,6 +31,7 @@ export class VideoStorage {
     this.serviceKey = serviceKey;
     this.fetchImpl = fetchImpl;
     this.now = now;
+    this.generationStorage = generationStorage;
   }
 
   async storeStartImage({ userId, jobId, image }) {
@@ -82,6 +92,21 @@ export class VideoStorage {
       throw new Error("generated_video_invalid");
     }
     const path = `${userId}/${jobId}/result.mp4`;
+    const storage = this.generationStorage();
+    if (storage.writesToBunny(RESULT_BUCKET) && storage.bunny) {
+      // Видео в Bunny включается только вместе с обновлёнными клиентами:
+      // текущие iOS и сайт принимают ссылку на видео лишь с хоста Supabase.
+      const sha256 = await sha256Bytes(normalized);
+      await uploadBunnyObject({
+        config: storage.bunny,
+        bucket: RESULT_BUCKET,
+        path,
+        bytes: normalized,
+        sha256,
+        fetchImpl: this.fetchImpl,
+      });
+      return { path, mimeType: "video/mp4", sha256, storage: "bunny" };
+    }
     await this.#upload(
       RESULT_BUCKET,
       path,
@@ -96,12 +121,27 @@ export class VideoStorage {
     };
   }
 
-  async signResult(path) {
+  /** @param {string} path @param {{inBunny?: boolean}} [options] */
+  async signResult(path, { inBunny = false } = {}) {
+    if (inBunny) return await this.#signBunny(path);
     return await this.#sign(
       RESULT_BUCKET,
       path,
       VIDEO_RESULT_SIGNED_URL_TTL_SECONDS,
     );
+  }
+
+  async #signBunny(path) {
+    const storage = this.generationStorage();
+    if (!storage.bunny) throw new Error("video_storage_bunny_not_configured");
+    const signed = await signBunnyObjectURL({
+      config: storage.bunny,
+      bucket: RESULT_BUCKET,
+      path,
+      expiresIn: VIDEO_RESULT_SIGNED_URL_TTL_SECONDS,
+      now: () => this.now().getTime(),
+    });
+    return { signedUrl: signed.signedURL, expiresAt: signed.expiresAt };
   }
 
   /**
@@ -182,6 +222,16 @@ export class VideoStorage {
     );
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) {
+      // Готовое видео уже в Bunny, а метка в галерее ещё не переставлена.
+      if (
+        shouldFallBackToBunny(
+          response.status,
+          bucket,
+          this.generationStorage(),
+        )
+      ) {
+        return await this.#signBunny(path);
+      }
       throw new Error(`video_storage_sign_failed_${response.status}`);
     }
     const signedPath = String(payload?.signedURL || payload?.signedUrl || "");
