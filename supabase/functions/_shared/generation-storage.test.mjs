@@ -287,14 +287,27 @@ test("promote moves only the caller's rows from the Supabase bucket to the alias
   assert.equal(attempts, 2);
 });
 
-test("fallback to Bunny only for missing generation objects with Bunny configured", () => {
+test("fallback to Bunny only for missing generation objects in the Bunny scope", () => {
   assert.equal(
     shouldFallBackToBunny(400, "image-generation-results", bunnyOnly),
     true,
   );
+  // Голос по умолчанию вне зоны: его ошибка остаётся ошибкой Supabase.
   assert.equal(
     shouldFallBackToBunny(404, "voice-generation-results", bunnyOnly),
+    false,
+  );
+  const voiceScope = readGenerationStorage(envOf({
+    ...bunnyEnv,
+    GENERATION_STORAGE_BUNNY_BUCKETS: "image,voice",
+  }));
+  assert.equal(
+    shouldFallBackToBunny(404, "voice-generation-results", voiceScope),
     true,
+  );
+  assert.equal(
+    shouldFallBackToBunny(404, "video-generation-results", voiceScope),
+    false,
   );
   assert.equal(
     shouldFallBackToBunny(400, "image-generation-results", noBunny),

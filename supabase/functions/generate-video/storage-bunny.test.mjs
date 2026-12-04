@@ -72,7 +72,7 @@ test("with video in the Bunny scope the result is PUT to the zone and signed by 
   assert.equal(calls.length, 1);
 });
 
-test("a Supabase 400 for a video result falls back to Bunny only when Bunny is configured", async () => {
+test("a Supabase 400 for a video result falls back to Bunny only with video in the scope", async () => {
   const missing = (env) =>
     new VideoStorage({
       supabaseUrl: "https://project.supabase.co",
@@ -80,12 +80,16 @@ test("a Supabase 400 for a video result falls back to Bunny only when Bunny is c
       generationStorage: storageFor(env),
       fetchImpl: async () => Response.json({}, { status: 400 }),
     });
-  const signed = await missing(bunnyEnv).signResult(
+  const videoScope = { ...bunnyEnv, GENERATION_STORAGE_BUNNY_BUCKETS: "video" };
+  const signed = await missing(videoScope).signResult(
     `${userId}/${jobId}/result.mp4`,
   );
   assert.match(signed.signedUrl, /^https:\/\/x5-generations\.b-cdn\.net\//);
-  await assert.rejects(
-    missing({}).signResult(`${userId}/${jobId}/result.mp4`),
-    /video_storage_sign_failed_400/,
-  );
+  // Видео вне зоны (по умолчанию только картинки) и без Bunny — прежняя ошибка.
+  for (const env of [bunnyEnv, {}]) {
+    await assert.rejects(
+      missing(env).signResult(`${userId}/${jobId}/result.mp4`),
+      /video_storage_sign_failed_400/,
+    );
+  }
 });

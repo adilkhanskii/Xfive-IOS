@@ -140,38 +140,44 @@ trend as (
     from public.trend_video_jobs t
     join public.video_generation_jobs j on j.id = t.job_id
    where j.result_object_path is not null
+),
+-- Строки галереи с бакетом Supabase, у которых файла в Supabase нет.
+missing as (
+  select a.bucket_id as bucket, a.object_path as path, 0::bigint as size
+    from public.generated_assets a
+   where a.bucket_id in (${sqlList(bucketNames)})
+     and not exists (select 1 from storage.objects o
+                      where o.bucket_id = a.bucket_id
+                        and o.name = a.object_path)
+),
+candidates as (
+  select bucket, path, size, true as in_supabase from objs
+  union all
+  select bucket, path, size, false from missing
 )
-select o.bucket, o.path, o.size,
+select c.bucket, c.path, c.size, c.in_supabase,
        a.id as asset_id, a.user_id::text as user_id,
        (alias.id is not null) as has_alias_row,
        (select e.sha256 from expected e
-         where e.bucket = o.bucket and e.path = o.path limit 1) as sha256,
+         where e.bucket = c.bucket and e.path = c.path limit 1) as sha256,
        exists (select 1 from expected e
-                where e.bucket = o.bucket and e.path = o.path) as in_manifest,
-       (o.bucket = 'video-generation-results'
-         and o.path in (select path from trend)) as is_trend
-  from objs o
+                where e.bucket = c.bucket and e.path = c.path) as in_manifest,
+       (c.bucket = 'video-generation-results'
+         and c.path in (select path from trend)) as is_trend
+  from candidates c
   left join public.generated_assets a
-    on a.bucket_id = o.bucket and a.object_path = o.path
+    on a.bucket_id = c.bucket and a.object_path = c.path
   left join public.generated_assets alias
-    on alias.bucket_id = 'bunny-' || o.bucket and alias.object_path = o.path
- order by o.bucket, o.path`;
+    on alias.bucket_id = 'bunny-' || c.bucket and alias.object_path = c.path
+ order by c.bucket, c.path`;
 }
 
 function summarySQL() {
-  const all = sqlList(GENERATION_RESULT_BUCKETS);
   return `
 select 'total' as kind, null::text as bucket,
        count(*)::bigint as n,
        coalesce(sum((o.metadata->>'size')::bigint), 0)::bigint as bytes
   from storage.objects o
-union all
-select 'stale_asset_rows', a.bucket_id, count(*)::bigint, 0::bigint
-  from public.generated_assets a
- where a.bucket_id in (${all})
-   and not exists (select 1 from storage.objects o
-                    where o.bucket_id = a.bucket_id and o.name = a.object_path)
- group by a.bucket_id
 union all
 select 'alias_rows', a.bucket_id, count(*)::bigint, 0::bigint
   from public.generated_assets a
@@ -214,7 +220,9 @@ function dryRun() {
     );
   const report = [];
   for (const bucket of GENERATION_RESULT_BUCKETS) {
-    const own = rows.filter((row) => row.bucket === bucket);
+    const all = rows.filter((row) => row.bucket === bucket);
+    const own = all.filter((row) => row.in_supabase !== false);
+    const notInSupabase = all.filter((row) => row.in_supabase === false);
     const sum = (list) => list.reduce((acc, row) => acc + Number(row.size), 0);
     const group = (kind) => own.filter((row) => classify(row) === kind);
     const move = group("move");
@@ -255,7 +263,9 @@ function dryRun() {
         already.length,
         countOf("alias_rows", bunnyAliasFor(bucket)),
       ),
-      stale_asset_rows: countOf("stale_asset_rows", bucket),
+      // Строки без файла в Supabase: --apply проверит их по Bunny и переключит,
+      // если файл там тот же. Руками как мусор не удалять.
+      rows_without_supabase_file: notInSupabase.length,
     });
   }
   const totalBytes = Number(total?.bytes || 0);
@@ -294,7 +304,7 @@ function printDryRun(result) {
     pad("сироты", 16),
     pad("тренд(web)", 11),
     pad("уже bunny", 10),
-    "битые строки",
+    "строк без файла в Supabase",
   ].join(" | ");
   console.log(header);
   console.log("-".repeat(header.length));
@@ -310,7 +320,7 @@ function printDryRun(result) {
       pad(`${item.orphans} / ${mb(item.orphan_bytes)}`, 16),
       pad(item.trend_skipped, 11),
       pad(item.already_in_bunny, 10),
-      item.stale_asset_rows,
+      item.rows_without_supabase_file,
     ].join(" | "));
   }
   console.log("");
@@ -330,6 +340,10 @@ function printDryRun(result) {
   console.log(
     "Манифесты генераций не меняются (пути те же): «манифесты N→0» = " +
       "N ссылок, 0 изменённых строк. Переключается только generated_assets.",
+  );
+  console.log(
+    "«Строк без файла в Supabase»: --apply проверит их по Bunny и переключит, " +
+      "если там тот же файл (sha256). Руками как мусор не удалять.",
   );
 }
 
@@ -354,7 +368,8 @@ async function apply() {
     const kind = classify(row);
     if (kind === "trend") return options["include-trend"];
     if (kind === "orphan") return options["include-orphans"];
-    return kind === "move";
+    // not_in_supabase безопасно: переключаем, только если в Bunny тот же файл.
+    return kind === "move" || kind === "not_in_supabase";
   });
   const limit = Math.max(0, Number(options.limit) || 0);
   const queue = limit ? rows.slice(0, limit) : rows;
@@ -375,7 +390,9 @@ async function apply() {
       try {
         const outcome = await migrateObject({ ...context, row });
         counters[outcome.status] = (counters[outcome.status] || 0) + 1;
-        counters.bytes += Number(row.size);
+        if (outcome.status === "copied" || outcome.status === "verified_existing") {
+          counters.bytes += Number(row.size);
+        }
         appendFileSync(statePath, `${JSON.stringify({ ...entry, ...outcome })}\n`);
       } catch (error) {
         counters.failed += 1;
@@ -393,6 +410,13 @@ async function apply() {
   await Promise.all(Array.from({ length: concurrency }, () => worker()));
   console.log(`done ${queue.length} objects: ${JSON.stringify(counters)}`);
   console.log(`state log: ${statePath} (Supabase copies were NOT deleted)`);
+  // Не ошибка переноса, но человеку надо посмотреть: строка есть, файла нет
+  // нигде, или в Bunny лежит другой файл (строку тогда не переключали).
+  const attention = (counters.missing_everywhere || 0) +
+    (counters.bunny_sha256_mismatch || 0);
+  if (attention) {
+    console.log(`check by hand: ${attention} rows (see state log statuses)`);
+  }
   if (counters.failed) process.exitCode = 1;
 }
 

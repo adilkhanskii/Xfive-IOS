@@ -5,6 +5,7 @@
 import { createHash } from "node:crypto";
 
 import {
+  downloadBunnyObject,
   promoteAssetsToBunny,
   statBunnyObject,
   uploadBunnyObject,
@@ -14,14 +15,60 @@ import {
  * move — есть строка галереи с бакетом Supabase (копируем и переключаем);
  * already — строка уже с меткой bunny-; trend — видео по шаблону с сайта
  * (generate-trend-video подписывает только Supabase, не трогаем);
- * orphan — объект без строки в БД (никто не читает, по умолчанию не копируем).
- * @param {{asset_id?: string | null, has_alias_row?: boolean, is_trend?: boolean}} row
+ * orphan — объект без строки в БД (никто не читает, по умолчанию не копируем);
+ * not_in_supabase — строка галереи есть, файла в Supabase нет: либо файл уже
+ * записан в Bunny, а метку не поставили, либо он потерян. Проверяем по Bunny.
+ * @param {{asset_id?: string | null, has_alias_row?: boolean, is_trend?: boolean, in_supabase?: boolean}} row
  */
 export function classifyObject(row) {
+  if (row.in_supabase === false) return "not_in_supabase";
   if (row.has_alias_row && !row.asset_id) return "already";
   if (row.is_trend) return "trend";
   if (!row.asset_id) return "orphan";
   return "move";
+}
+
+async function sha256InBunny({ bunny, row, stat, fetchImpl }) {
+  if (stat.sha256) return stat.sha256;
+  const response = await downloadBunnyObject({
+    config: bunny,
+    bucket: row.bucket,
+    path: row.path,
+    fetchImpl,
+  });
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+// Строка без файла в Supabase: переключаем, только если в Bunny лежит
+// именно тот файл (sha256 из манифеста), иначе честно сообщаем «нет нигде».
+async function reconcileFromBunny({
+  row,
+  supabaseURL,
+  serviceKey,
+  bunny,
+  fetchImpl,
+}) {
+  const stat = await statBunnyObject({
+    config: bunny,
+    bucket: row.bucket,
+    path: row.path,
+    fetchImpl,
+  });
+  if (!stat || !(stat.length > 0)) return { status: "missing_everywhere" };
+  if (row.sha256) {
+    const actual = await sha256InBunny({ bunny, row, stat, fetchImpl });
+    if (actual !== row.sha256) return { status: "bunny_sha256_mismatch" };
+  }
+  const switched = await promoteAssetsToBunny({
+    supabaseURL,
+    serviceRoleKey: serviceKey,
+    userID: String(row.user_id || ""),
+    bucket: row.bucket,
+    paths: [row.path],
+    fetchImpl,
+  });
+  return { status: "reconciled", switched };
 }
 
 async function downloadSupabaseObject({
@@ -59,7 +106,17 @@ export async function migrateObject({
   bunny,
   fetchImpl = fetch,
 }) {
-  if (classifyObject(row) === "already") return { status: "already_switched" };
+  const kind = classifyObject(row);
+  if (kind === "already") return { status: "already_switched" };
+  if (kind === "not_in_supabase") {
+    return await reconcileFromBunny({
+      row,
+      supabaseURL,
+      serviceKey,
+      bunny,
+      fetchImpl,
+    });
+  }
   const bytes = await downloadSupabaseObject({
     supabaseURL,
     serviceKey,
@@ -75,9 +132,10 @@ export async function migrateObject({
   }
   const target = { config: bunny, bucket: row.bucket, path: row.path };
   const before = await statBunnyObject({ ...target, fetchImpl });
+  // Готовую копию берём, только если совпал sha256. Нет хэша в листинге —
+  // перезаливаем: PUT с Checksum Bunny сам сверяет содержимое.
   const sameInBunny = Boolean(
-    before && before.length === bytes.byteLength &&
-      (!before.sha256 || before.sha256 === sha256),
+    before && before.length === bytes.byteLength && before.sha256 === sha256,
   );
   if (!sameInBunny) {
     await uploadBunnyObject({ ...target, bytes, sha256, fetchImpl });

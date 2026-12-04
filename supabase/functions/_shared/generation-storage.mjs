@@ -163,8 +163,18 @@ export function readGenerationStorage(getEnv = defaultEnvironment) {
     /** @param {string} bucket */
     writesToBunny: (bucket) =>
       requested && bunny !== null && scope.includes(bucket),
+    // Файл без метки bunny- может лежать в Bunny только для бакетов из scope:
+    // для остальных запасной путь не включаем, ответы как раньше.
+    /** @param {string} bucket */
+    mayBeInBunny: (bucket) =>
+      bunny !== null && scope.includes(baseBucketOf(bucket)),
   });
 }
+
+// Таймауты Storage API: зависший Bunny не должен держать запрос генерации.
+const UPLOAD_TIMEOUT_MS = 120_000;
+const DOWNLOAD_TIMEOUT_MS = 60_000;
+const API_TIMEOUT_MS = 10_000;
 
 function base64Url(bytes) {
   let binary = "";
@@ -262,6 +272,7 @@ export async function uploadBunnyObject({
           : {}),
       },
       body: Uint8Array.from(bytes).buffer,
+      signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
     },
   );
   await response.body?.cancel?.().catch?.(() => undefined);
@@ -289,6 +300,7 @@ export async function downloadBunnyObject({
         "Accept": "*/*",
       },
       redirect: "manual",
+      signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
     },
   );
   if (!response.ok || !response.body) {
@@ -319,6 +331,7 @@ export async function deleteBunnyObjects({
       {
         method: "DELETE",
         headers: { "AccessKey": config.accessKey },
+        signal: AbortSignal.timeout(API_TIMEOUT_MS),
       },
     );
     await response.body?.cancel?.().catch?.(() => undefined);
@@ -347,6 +360,7 @@ export async function statBunnyObject({
         "AccessKey": config.accessKey,
         "Accept": "application/json",
       },
+      signal: AbortSignal.timeout(API_TIMEOUT_MS),
     },
   );
   if (response.status === 404) {
@@ -416,6 +430,7 @@ export async function promoteAssetsToBunny({
         bucket_id: alias,
         updated_at: new Date().toISOString(),
       }),
+      signal: AbortSignal.timeout(API_TIMEOUT_MS),
     }).catch(() => null);
     if (response?.ok) {
       const rows = await response.json().catch(() => []);
@@ -431,12 +446,12 @@ export async function promoteAssetsToBunny({
 
 /**
  * Supabase отвечает 400/404, когда объекта нет (файл записан в Bunny, а метка
- * ещё не переставлена). Только для бакетов генераций и при настроенном Bunny.
+ * ещё не переставлена). Только для бакетов из scope и при настроенном Bunny.
  * @param {number} status
  * @param {unknown} bucket
- * @param {unknown} storage
+ * @param {{mayBeInBunny?: (bucket: string) => boolean} | null | undefined} storage
  */
 export function shouldFallBackToBunny(status, bucket, storage) {
   return (status === 400 || status === 404) && isGenerationBucket(bucket) &&
-    Boolean(/** @type {{bunny?: unknown}} */ (storage)?.bunny);
+    Boolean(storage?.mayBeInBunny?.(String(bucket)));
 }

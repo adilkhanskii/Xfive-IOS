@@ -32,13 +32,19 @@ const row = {
 };
 
 // Имитация: Supabase отдаёт файл, Bunny хранит то, что ему залили.
-function fakeWorld({ bunnyHas = null, supabaseBytes = bytes } = {}) {
+// withChecksum=false — листинг Bunny без хэша (тогда сверяем иначе).
+function fakeWorld({
+  bunnyHas = null,
+  supabaseBytes = bytes,
+  withChecksum = true,
+} = {}) {
   const calls = [];
   let stored = bunnyHas;
   const fetchImpl = async (url, options = {}) => {
     const method = options.method || "GET";
     const target = String(url);
-    calls.push(`${method} ${new URL(target).hostname}`);
+    const listing = target.endsWith("/");
+    calls.push(`${method} ${new URL(target).hostname}${listing ? " list" : ""}`);
     if (target.includes("/storage/v1/object/authenticated/")) {
       return new Response(supabaseBytes);
     }
@@ -48,12 +54,13 @@ function fakeWorld({ bunnyHas = null, supabaseBytes = bytes } = {}) {
     }
     if (target.includes("storage.bunnycdn.com") && method === "GET") {
       if (!stored) return new Response("", { status: 404 });
+      if (!listing) return new Response(stored);
       const digest = createHash("sha256").update(stored).digest("hex");
       return Response.json([{
         ObjectName: "0.png",
         IsDirectory: false,
         Length: stored.byteLength,
-        Checksum: digest.toUpperCase(),
+        Checksum: withChecksum ? digest.toUpperCase() : null,
       }]);
     }
     if (target.includes("/rest/v1/generated_assets") && method === "PATCH") {
@@ -76,11 +83,59 @@ test("copies, verifies in Bunny, then switches the gallery row", async () => {
   assert.deepEqual(outcome, { status: "copied", sha256, switched: 1 });
   assert.deepEqual(world.calls, [
     "GET project.supabase.co",
-    "GET storage.bunnycdn.com",
+    "GET storage.bunnycdn.com list",
     "PUT storage.bunnycdn.com",
+    "GET storage.bunnycdn.com list",
+    "PATCH project.supabase.co",
+  ]);
+});
+
+test("a copy in Bunny without a listed checksum is not trusted: re-upload with Checksum", async () => {
+  const world = fakeWorld({ bunnyHas: bytes, withChecksum: false });
+  const outcome = await migrateObject({ ...context, row, ...world });
+  assert.equal(outcome.status, "copied");
+  assert.equal(world.calls.includes("PUT storage.bunnycdn.com"), true);
+});
+
+test("a row without a Supabase file is switched only if Bunny has the same file", async () => {
+  const missingRow = { ...row, in_supabase: false, size: 0 };
+
+  const same = fakeWorld({ bunnyHas: bytes });
+  assert.deepEqual(
+    await migrateObject({ ...context, row: missingRow, ...same }),
+    { status: "reconciled", switched: 1 },
+  );
+  assert.deepEqual(same.calls, [
+    "GET storage.bunnycdn.com list",
+    "PATCH project.supabase.co",
+  ]);
+
+  // Нет хэша в листинге — скачиваем из Bunny и считаем сами.
+  const noChecksum = fakeWorld({ bunnyHas: bytes, withChecksum: false });
+  assert.equal(
+    (await migrateObject({ ...context, row: missingRow, ...noChecksum }))
+      .status,
+    "reconciled",
+  );
+  assert.deepEqual(noChecksum.calls, [
+    "GET storage.bunnycdn.com list",
     "GET storage.bunnycdn.com",
     "PATCH project.supabase.co",
   ]);
+
+  const other = fakeWorld({ bunnyHas: Uint8Array.from([7, 7]) });
+  assert.deepEqual(
+    await migrateObject({ ...context, row: missingRow, ...other }),
+    { status: "bunny_sha256_mismatch" },
+  );
+  assert.equal(other.calls.some((call) => call.startsWith("PATCH")), false);
+
+  const nowhere = fakeWorld();
+  assert.deepEqual(
+    await migrateObject({ ...context, row: missingRow, ...nowhere }),
+    { status: "missing_everywhere" },
+  );
+  assert.deepEqual(nowhere.calls, ["GET storage.bunnycdn.com list"]);
 });
 
 test("a re-run reuses the verified copy and never deletes anything", async () => {
@@ -117,4 +172,8 @@ test("classification keeps trend videos and orphans out of the default run", () 
   );
   assert.equal(classifyObject({ ...row, is_trend: true }), "trend");
   assert.equal(classifyObject({ ...row, asset_id: null }), "orphan");
+  assert.equal(
+    classifyObject({ ...row, in_supabase: false }),
+    "not_in_supabase",
+  );
 });
