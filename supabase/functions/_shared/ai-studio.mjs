@@ -1,3 +1,12 @@
+import {
+  baseBucketOf,
+  downloadBunnyObject,
+  isBunnyAlias,
+  readGenerationStorage,
+  shouldFallBackToBunny,
+  signBunnyObjectURL,
+} from "./generation-storage.mjs";
+
 export const aiStudioCorsHeaders = Object.freeze({
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers":
@@ -109,15 +118,26 @@ export async function aiREST({
   return payload;
 }
 
-/** @param {{supabaseURL: string, serviceRoleKey: string, bucket: string, path: string, expiresIn?: number}} options */
+/** @param {{supabaseURL: string, serviceRoleKey: string, bucket: string, path: string, expiresIn?: number, storage?: ReturnType<typeof readGenerationStorage>, fetchImpl?: typeof fetch}} options */
 export async function signAIStorageObject({
   supabaseURL,
   serviceRoleKey,
   bucket,
   path,
   expiresIn = 900,
+  storage = readGenerationStorage(),
+  fetchImpl = fetch,
 }) {
-  const response = await fetch(
+  // Метка bunny-: файл уже в Bunny — ссылку подписываем сами, Supabase не нужен.
+  if (isBunnyAlias(bucket)) {
+    return await signBunnyObjectURL({
+      config: requireBunny(storage),
+      bucket: baseBucketOf(bucket),
+      path,
+      expiresIn,
+    });
+  }
+  const response = await fetchImpl(
     `${supabaseURL}/storage/v1/object/sign/${encodeStoragePath(bucket)}/${
       encodeStoragePath(path)
     }`,
@@ -129,6 +149,15 @@ export async function signAIStorageObject({
   );
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
+    // Новый файл уже в Bunny, а метку ещё не переставили — отдаём ссылку Bunny.
+    if (shouldFallBackToBunny(response.status, bucket, storage)) {
+      return await signBunnyObjectURL({
+        config: requireBunny(storage),
+        bucket,
+        path,
+        expiresIn,
+      });
+    }
     throw new Error(`ai_storage_sign_failed_${response.status}`);
   }
   const signedPath = String(payload?.signedURL || payload?.signedUrl || "");
@@ -144,15 +173,26 @@ export async function signAIStorageObject({
   };
 }
 
-/** @param {{supabaseURL: string, serviceRoleKey: string, bucket: string, path: string, maximumBytes: number}} options */
+/** @param {{supabaseURL: string, serviceRoleKey: string, bucket: string, path: string, maximumBytes: number, storage?: ReturnType<typeof readGenerationStorage>, fetchImpl?: typeof fetch}} options */
 export async function downloadAIStorageObject({
   supabaseURL,
   serviceRoleKey,
   bucket,
   path,
   maximumBytes,
+  storage = readGenerationStorage(),
+  fetchImpl = fetch,
 }) {
-  const response = await fetch(
+  if (isBunnyAlias(bucket)) {
+    return await readBunnyBytes({
+      storage,
+      bucket: baseBucketOf(bucket),
+      path,
+      maximumBytes,
+      fetchImpl,
+    });
+  }
+  const response = await fetchImpl(
     `${supabaseURL}/storage/v1/object/authenticated/${
       encodeStoragePath(bucket)
     }/${encodeStoragePath(path)}`,
@@ -162,11 +202,48 @@ export async function downloadAIStorageObject({
     },
   );
   if (!response.ok || !response.body) {
+    if (shouldFallBackToBunny(response.status, bucket, storage)) {
+      return await readBunnyBytes({
+        storage,
+        bucket,
+        path,
+        maximumBytes,
+        fetchImpl,
+      });
+    }
     throw new Error(`ai_storage_download_failed_${response.status}`);
   }
   const declared = Number(response.headers.get("Content-Length") || 0);
   if (declared > maximumBytes) throw new Error("ai_storage_object_too_large");
   return await readBoundedBytes(response, maximumBytes);
+}
+
+/** @param {{storage: ReturnType<typeof readGenerationStorage>, bucket: string, path: string, maximumBytes: number, fetchImpl: typeof fetch}} options */
+async function readBunnyBytes({
+  storage,
+  bucket,
+  path,
+  maximumBytes,
+  fetchImpl,
+}) {
+  const response = await downloadBunnyObject({
+    config: requireBunny(storage),
+    bucket,
+    path,
+    fetchImpl,
+  });
+  const declared = Number(response.headers.get("Content-Length") || 0);
+  if (declared > maximumBytes) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new Error("ai_storage_object_too_large");
+  }
+  return await readBoundedBytes(response, maximumBytes);
+}
+
+/** @param {ReturnType<typeof readGenerationStorage> | undefined} storage */
+function requireBunny(storage) {
+  if (!storage?.bunny) throw new Error("ai_storage_bunny_not_configured");
+  return storage.bunny;
 }
 
 /** @param {{supabaseURL: string, serviceRoleKey: string, bucket: string, path: string, mimeType: string, bytes: Uint8Array, upsert?: boolean}} options */

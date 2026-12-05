@@ -21,6 +21,11 @@ import {
   getGoogleWebhookJwks,
 } from "./google-webhook.mjs";
 import { createVideoReconcileHandler } from "./reconcile.mjs";
+import {
+  bunnyAliasFor,
+  promoteAssetsToBunny,
+  readGenerationStorage,
+} from "../_shared/generation-storage.mjs";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -84,9 +89,13 @@ const moderateRequest = createFailoverVideoModerator([
     : []),
 ]);
 
+const RESULT_BUCKET = "video-generation-results";
+const generationStorage = () =>
+  readGenerationStorage((name: string) => Deno.env.get(name));
 const storage = new VideoStorage({
   supabaseUrl,
   serviceKey: serviceRoleKey,
+  generationStorage,
 });
 
 const webhookUrl = `${supabaseUrl}/functions/v1/generate-video?webhook=fal`;
@@ -255,6 +264,7 @@ async function finalizeResultForJob({
   providerName: "byteplus" | "fal" | "google" | "openai";
   loadResult: () => Promise<ProviderVideoResult> | ProviderVideoResult;
 }) {
+  let storedInBunny = false;
   return await finalizeVideoGenerationResult({
     job: row,
     providerName,
@@ -270,13 +280,40 @@ async function finalizeResultForJob({
           ? { "x-goog-api-key": googleKey }
           : {},
       }),
-    storeResult: (parameters: {
+    storeResult: async (parameters: {
       userId: string;
       jobId: string;
       bytes: Uint8Array;
-    }) => storage.storeResult(parameters),
-    completeJob: (parameters: JsonRecord) =>
-      callServiceRpc("complete_video_generation_job", parameters),
+    }) => {
+      const stored = await storage.storeResult(parameters);
+      storedInBunny = (stored as { storage?: string }).storage === "bunny";
+      return stored;
+    },
+    completeJob: async (parameters: JsonRecord) => {
+      const outcome = await callServiceRpc(
+        "complete_video_generation_job",
+        parameters,
+      );
+      if (
+        storedInBunny &&
+        ["completed", "already_completed"].includes(String(outcome?.status))
+      ) {
+        // Строку галереи создал триггер с бакетом Supabase — ставим метку bunny-.
+        await promoteAssetsToBunny({
+          supabaseURL: supabaseUrl,
+          serviceRoleKey,
+          userID: row.user_id,
+          bucket: RESULT_BUCKET,
+          paths: [String(parameters.p_result_object_path || "")],
+        }).catch((error) => {
+          console.error(JSON.stringify({
+            event: "video_generation_asset_promote_failed",
+            reason: error instanceof Error ? error.message : "unknown",
+          }));
+        });
+      }
+      return outcome;
+    },
     failJob: (parameters: JsonRecord) =>
       callServiceRpc("fail_video_generation_job", parameters),
     cleanupInput: cleanupStartImage,
@@ -284,17 +321,33 @@ async function finalizeResultForJob({
 }
 
 async function createSignedVideoUrl(path: string) {
+  // Строка с меткой bunny- — видео в Bunny. Без настроенного Bunny — как раньше.
+  if (generationStorage().bunny) {
+    const asset = await callServiceRpc("generated_asset_by_object_service", {
+      p_bucket_id: bunnyAliasFor(RESULT_BUCKET),
+      p_object_path: path,
+    }).catch(() => null);
+    if (asset?.status === "found") {
+      return await storage.signResult(path, { inBunny: true });
+    }
+  }
   return await storage.signResult(path);
 }
 
 async function assetForVideoResult(path: string, userId: string) {
-  const asset = await callServiceRpc("generated_asset_by_object_service", {
-    p_bucket_id: "video-generation-results",
-    p_object_path: path,
-  });
-  return asset.status === "found" && String(asset.user_id || "") === userId
-    ? asset
-    : null;
+  const buckets = generationStorage().bunny
+    ? [bunnyAliasFor(RESULT_BUCKET), RESULT_BUCKET]
+    : [RESULT_BUCKET];
+  for (const bucket of buckets) {
+    const asset = await callServiceRpc("generated_asset_by_object_service", {
+      p_bucket_id: bucket,
+      p_object_path: path,
+    });
+    if (asset.status === "found") {
+      return String(asset.user_id || "") === userId ? asset : null;
+    }
+  }
+  return null;
 }
 
 async function recordVideoHealth(success: boolean, errorCode: string | null) {

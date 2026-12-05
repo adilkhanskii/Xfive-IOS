@@ -630,3 +630,19 @@ export function buildFinalPrompt(
     "Premium commercial composition, clean lighting, high detail, ready for social media or ads.",
   ].join("\n");
 }
+
+const IMAGE_ATTEMPT_PATH =
+  /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/(?:explicit|legacy)\/[A-Za-z0-9_-]{1,128}\/[1-9][0-9]{0,8})\/[0-3]\.(?:png|jpg|webp)$/i;
+
+// Папка одной попытки: <user>/<explicit|legacy>/<digest>/<attempt>. В Bunny её
+// удаляем целиком (один запрос вместо десятков), но только для путей точно
+// нашего формата — иначе рекурсивное удаление может стереть лишнее.
+export function imageAttemptDirectories(paths) {
+  return [
+    ...new Set(
+      (Array.isArray(paths) ? paths : [])
+        .map((path) => IMAGE_ATTEMPT_PATH.exec(String(path || ""))?.[1] || "")
+        .filter(Boolean),
+    ),
+  ];
+}

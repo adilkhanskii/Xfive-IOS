@@ -1,0 +1,78 @@
+import { createClient } from "@supabase/supabase-js";
+import { createMigrateGenerationStorageHandler } from "./handler.mjs";
+
+// verify_jwt = false (config.toml), как у других служебных функций: вызывает
+// только оператор с Authorization: Bearer <SUPABASE_SERVICE_ROLE_KEY>,
+// сверка в handler. Ключи Bunny — из секретов функции (Deno.env).
+const supabaseURL = requiredEnvironment("SUPABASE_URL").replace(/\/+$/, "");
+const serviceRoleKey = requiredEnvironment("SUPABASE_SERVICE_ROLE_KEY");
+const admin = createClient(supabaseURL, serviceRoleKey, {
+  auth: { persistSession: false, autoRefreshToken: false },
+});
+
+type AssetQuery = { buckets: string[]; after: string; limit?: number };
+type Row = Record<string, unknown>;
+
+Deno.serve(createMigrateGenerationStorageHandler({
+  supabaseURL,
+  serviceRoleKey,
+  getEnv: (name: string) => Deno.env.get(name),
+  fetchImpl: fetch,
+  // Порциями по id: переведённые строки (bucket_id = bunny-…) сюда уже не
+  // попадают, поэтому повторный вызов продолжает с места.
+  listAssets: async ({ buckets, after, limit }: AssetQuery) => {
+    let query = admin
+      .from("generated_assets")
+      .select("id, user_id, bucket_id, object_path, source_id")
+      .in("bucket_id", buckets);
+    if (after) query = query.gt("id", after);
+    const { data, error } = await query.order("id").limit(limit ?? 100);
+    if (error) throw new Error("generated_assets_list_failed");
+    return (data ?? []) as unknown as Row[];
+  },
+  countAssets: async ({ buckets, after }: AssetQuery) => {
+    let query = admin
+      .from("generated_assets")
+      .select("id", { count: "exact", head: true })
+      .in("bucket_id", buckets);
+    if (after) query = query.gt("id", after);
+    const { count, error } = await query;
+    if (error || typeof count !== "number") {
+      throw new Error("generated_assets_count_failed");
+    }
+    return count;
+  },
+  selectIn: async (
+    table: string,
+    columns: string,
+    column: string,
+    values: string[],
+  ) => {
+    const { data, error } = await admin
+      .from(table)
+      .select(columns)
+      .in(column, values);
+    if (error) throw new Error(`${table}_select_failed`);
+    return (data ?? []) as unknown as Row[];
+  },
+  // Листинг папки через Storage API: storage.objects наружу не открыт, а
+  // metadata.size здесь тот же.
+  listFolder: async (bucket: string, folder: string) => {
+    const { data, error } = await admin.storage.from(bucket).list(folder, {
+      limit: 1000,
+      sortBy: { column: "name", order: "asc" },
+    });
+    if (error || !data) throw new Error("supabase_list_failed");
+    // У папок в листинге id = null — берём только файлы.
+    return data.filter((item) => item.id).map((item) => ({
+      name: item.name,
+      size: Number(item.metadata?.size ?? 0),
+    }));
+  },
+}));
+
+function requiredEnvironment(name: string): string {
+  const value = String(Deno.env.get(name) || "").trim();
+  if (!value) throw new Error(`${name.toLowerCase()}_missing`);
+  return value;
+}

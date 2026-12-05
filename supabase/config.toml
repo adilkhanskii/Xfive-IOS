@@ -46,3 +46,9 @@ verify_jwt = false
 # токен пользователя проверяется внутри (portfolio_video_playback_grant).
 [functions.portfolio-video-playback]
 verify_jwt = false
+
+# Одноразовый перенос старых результатов генераций в Bunny Storage. Вызывает
+# только оператор с Authorization: Bearer <SUPABASE_SERVICE_ROLE_KEY>,
+# сверка в handler. Копии в Supabase не удаляет.
+[functions.migrate-generation-storage]
+verify_jwt = false
