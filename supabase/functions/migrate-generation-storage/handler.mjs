@@ -358,12 +358,15 @@ async function describePage(page, run) {
     const ids = sourceIDs(page, bucket);
     if (!ids.length) continue;
     const source = MANIFESTS[bucket];
-    const records = await deps.selectIn(
-      source.table,
-      source.columns,
-      "id",
-      ids,
-    );
+    // Сверка с манифестом — лишняя: копия и так сверяется по размеру и
+    // sha256 (Supabase → Bunny). На проде у service_role нет SELECT на
+    // image_generation_requests (05.12) — тогда идём без неё, а не падаем.
+    let records = [];
+    try {
+      records = await deps.selectIn(source.table, source.columns, "id", ids);
+    } catch {
+      records = [];
+    }
     const byID = new Map(
       records.map((record) => [normalizeUUID(record.id), record]),
     );

@@ -318,3 +318,18 @@ test("voice and video stay out unless they are in the Bunny scope", async () => 
   const badCursor = await call(world(), { after: "../x" });
   assert.equal(badCursor.body.error, "after_invalid");
 });
+
+test("no SELECT on the request table (prod 05.12): copy goes on without the manifest", async () => {
+  const w = world({ count: 2 });
+  w.deps.selectIn = async (table) => {
+    if (table === "image_generation_requests") {
+      throw new Error("image_generation_requests_select_failed");
+    }
+    return [];
+  };
+  const result = await call(w, { dryRun: false, limit: 2, concurrency: 1 });
+  assert.equal(result.status, 200);
+  assert.equal(result.body.migrated, 2);
+  assert.deepEqual(w.assets.map((row) => row.bucket_id), [ALIAS, ALIAS]);
+  assert.equal(w.bunnyFiles.size, 2);
+});
