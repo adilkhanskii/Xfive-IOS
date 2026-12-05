@@ -7,7 +7,7 @@ import {
   classifyObject,
   migrateObject,
 } from "./generation-storage-migration.mjs";
-import { normalizeBunnyStorageConfig } from "../functions/_shared/generation-storage.mjs";
+import { normalizeBunnyStorageConfig } from "./generation-storage.mjs";
 
 const userID = "11111111-1111-4111-8111-111111111111";
 const path = `${userID}/explicit/${"c".repeat(64)}/1/0.png`;

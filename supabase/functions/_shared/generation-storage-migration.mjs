@@ -1,15 +1,23 @@
-// Один шаг переноса объекта Supabase → Bunny (для migrate-generation-storage-to-bunny.mjs).
-// Вынесено отдельно, чтобы проверить тестами без прода. DELETE здесь нет и
-// быть не должно: копию в Supabase удаляют отдельно, по «да» владельца.
-
-import { createHash } from "node:crypto";
+// Один шаг переноса объекта Supabase → Bunny. Общий для CLI
+// (supabase/scripts/migrate-generation-storage-to-bunny.mjs) и Edge Function
+// migrate-generation-storage, поэтому лежит в _shared и без node:crypto —
+// один код в Deno и в node. DELETE здесь нет и быть не должно: копию в
+// Supabase удаляют отдельно, по «да» владельца.
 
 import {
   downloadBunnyObject,
   promoteAssetsToBunny,
   statBunnyObject,
   uploadBunnyObject,
-} from "../functions/_shared/generation-storage.mjs";
+} from "./generation-storage.mjs";
+
+/** @param {Uint8Array} bytes */
+async function sha256Hex(bytes) {
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+}
 
 /**
  * move — есть строка галереи с бакетом Supabase (копируем и переключаем);
@@ -36,8 +44,7 @@ async function sha256InBunny({ bunny, row, stat, fetchImpl }) {
     path: row.path,
     fetchImpl,
   });
-  const bytes = new Uint8Array(await response.arrayBuffer());
-  return createHash("sha256").update(bytes).digest("hex");
+  return await sha256Hex(new Uint8Array(await response.arrayBuffer()));
 }
 
 // Строка без файла в Supabase: переключаем, только если в Bunny лежит
@@ -123,7 +130,7 @@ export async function migrateObject({
     row,
     fetchImpl,
   });
-  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  const sha256 = await sha256Hex(bytes);
   if (bytes.byteLength !== Number(row.size)) {
     throw new Error(`size_mismatch_supabase_${bytes.byteLength}_${row.size}`);
   }

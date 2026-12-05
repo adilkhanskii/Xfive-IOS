@@ -23,6 +23,8 @@
 // Для --apply нужны env: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY,
 // BUNNY_STORAGE_ZONE, BUNNY_STORAGE_KEY, BUNNY_STORAGE_HOST,
 // BUNNY_STORAGE_CDN_HOST, BUNNY_STORAGE_TOKEN_KEY.
+// Ключей Bunny на руках нет (они только в секретах функций) — тот же перенос
+// на сервере: Edge Function migrate-generation-storage.
 
 import { spawnSync } from "node:child_process";
 import { appendFileSync, writeFileSync } from "node:fs";
@@ -34,10 +36,11 @@ import {
   GENERATION_RESULT_BUCKETS,
   normalizeBunnyStorageConfig,
 } from "../functions/_shared/generation-storage.mjs";
+// Тот же шаг переноса, что в Edge Function migrate-generation-storage.
 import {
   classifyObject as classify,
   migrateObject,
-} from "./generation-storage-migration.mjs";
+} from "../functions/_shared/generation-storage-migration.mjs";
 
 const SHORT_NAMES = { image: 0, voice: 1, video: 2 };
 const MiB = 1024 * 1024;

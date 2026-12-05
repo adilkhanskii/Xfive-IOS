@@ -28,6 +28,8 @@ on:
       - "supabase/functions/generate-influencer-video/**"
       - "supabase/functions/_shared/ai-studio.mjs"
       - "supabase/functions/_shared/generation-storage.mjs"
+      - "supabase/functions/_shared/generation-storage-migration*.mjs"
+      - "supabase/functions/migrate-generation-storage/**"
       - "supabase/scripts/**"
       - "supabase/functions/voice-generation-webhook/**"
       - "supabase/functions/account-deletion-cleanup/**"
@@ -324,6 +326,12 @@ jobs:
             supabase/functions/account-deletion-cleanup/index.ts \
             supabase/functions/startup-chat/index.ts \
             supabase/functions/fruit-story/index.ts
+          (
+            cd supabase/functions/migrate-generation-storage
+            deno fmt --check
+            deno lint
+            deno check --frozen index.ts
+          )
           node --test \
             supabase/functions/generate-video/*.test.mjs \
             supabase/functions/generate-voice/*.test.mjs \
@@ -340,7 +348,8 @@ jobs:
             supabase/tests/startup_chat_rate_limit_contract_test.mjs \
             supabase/tests/fruit_story_backend_contract_test.mjs \
             supabase/functions/_shared/generation-storage.test.mjs \
-            supabase/scripts/generation-storage-migration.test.mjs
+            supabase/functions/_shared/generation-storage-migration.test.mjs \
+            supabase/functions/migrate-generation-storage/*.test.mjs
 
       - name: Verify Bunny Stream course video functions
         run: |
