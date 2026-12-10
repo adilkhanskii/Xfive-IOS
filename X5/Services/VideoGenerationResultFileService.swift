@@ -128,6 +128,13 @@ final class VideoGenerationResultFileService {
         _ url: URL,
         expectedHost: String
     ) -> Bool {
+        // Старое видео (сервер переносит его в Bunny Storage) — Bunny CDN.
+        if GenerationMediaURL.isSignedBunnyURL(
+            url,
+            bucket: GenerationMediaURL.videoBucket
+        ) {
+            return true
+        }
         guard
             url.scheme?.lowercased() == "https",
             url.host?.lowercased() == expectedHost.lowercased(),

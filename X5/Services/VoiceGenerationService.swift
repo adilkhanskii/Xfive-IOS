@@ -592,10 +592,15 @@ final class VoiceGenerationService {
                 VoiceGenerationResult.self,
                 from: data
             )
+            // Supabase — как раньше; старая озвучка может лежать в Bunny CDN.
             guard
                 result.audioURL.scheme?.lowercased() == "https",
                 result.audioURL.host?.lowercased()
                     == baseURL.host?.lowercased()
+                    || GenerationMediaURL.isSignedBunnyURL(
+                        result.audioURL,
+                        bucket: GenerationMediaURL.voiceBucket
+                    )
             else {
                 throw VoiceGenerationServiceError.invalidResponse
             }
@@ -682,8 +687,7 @@ final class VoiceGenerationShareFileService {
         audioURL: URL,
         requestID: String
     ) async throws -> URL {
-        guard audioURL.scheme?.lowercased() == "https",
-              audioURL.host?.lowercased() == expectedHost,
+        guard isTrustedAudioURL(audioURL),
               UUID(uuidString: requestID) != nil
         else {
             throw VoiceGenerationShareFileError.invalidURL
@@ -702,8 +706,8 @@ final class VoiceGenerationShareFileService {
 
         guard let http = response as? HTTPURLResponse,
               (200..<300).contains(http.statusCode),
-              http.url?.scheme?.lowercased() == "https",
-              http.url?.host?.lowercased() == expectedHost,
+              let finalURL = http.url,
+              isTrustedAudioURL(finalURL),
               data.count > 3,
               data.count <= Self.maximumAudioBytes,
               Self.looksLikeMP3(data)
@@ -735,6 +739,16 @@ final class VoiceGenerationShareFileService {
             return
         }
         try? fileManager.removeItem(at: fileURL)
+    }
+
+    /// Supabase — как раньше; старая озвучка может лежать в Bunny CDN.
+    private func isTrustedAudioURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https" else { return false }
+        return url.host?.lowercased() == expectedHost
+            || GenerationMediaURL.isSignedBunnyURL(
+                url,
+                bucket: GenerationMediaURL.voiceBucket
+            )
     }
 
     private static func looksLikeMP3(_ data: Data) -> Bool {

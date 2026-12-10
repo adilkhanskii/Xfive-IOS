@@ -183,7 +183,13 @@ export class VoiceGenerationBackend {
         p_bucket_id: bunnyAliasFor(RESULT_BUCKET),
         p_object_path: path,
       }).catch(() => null);
-      if (asset?.status === "found") return await this.#signBunny(path);
+      if (asset?.status === "found") {
+        // iOS 1.1.22 принимает только ссылку Supabase: пока N > 0 и копия
+        // там не удалена — отдаём её, иначе Bunny.
+        return storage.prefersSupabaseCopy(RESULT_BUCKET)
+          ? await this.signAudio(path, { bunnyIfMissing: true })
+          : await this.#signBunny(path);
+      }
     }
     return await this.signAudio(path);
   }
@@ -239,7 +245,8 @@ export class VoiceGenerationBackend {
     });
   }
 
-  async signAudio(path) {
+  /** @param {string} path @param {{bunnyIfMissing?: boolean}} [options] */
+  async signAudio(path, { bunnyIfMissing = false } = {}) {
     const response = await this.fetchImpl(
       `${this.supabaseURL}/storage/v1/object/sign/${RESULT_BUCKET}/${
         encodeStoragePath(path)
@@ -255,8 +262,11 @@ export class VoiceGenerationBackend {
     );
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) {
-      // Файла нет в Supabase — он уже в Bunny, метку ещё не переставили.
+      // Файла нет в Supabase — он уже в Bunny: метку ещё не переставили или
+      // копию в Supabase уже удалили (bunnyIfMissing — строка с меткой bunny-).
+      const missing = response.status === 400 || response.status === 404;
       if (
+        (bunnyIfMissing && missing) ||
         shouldFallBackToBunny(
           response.status,
           RESULT_BUCKET,

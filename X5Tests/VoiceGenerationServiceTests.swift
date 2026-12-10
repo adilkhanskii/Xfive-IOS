@@ -478,6 +478,108 @@ final class VoiceGenerationServiceTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
     }
 
+    // Этап 2б: старая озвучка может прийти ссылкой Bunny CDN (зона из ссылки).
+    func testGenerateAcceptsSignedBunnyAudioButNotOtherHosts() async throws {
+        let bunny = "https://x5generations.b-cdn.net/voice-generation-results/u/explicit/h/1/audio.mp3?token=HS256-abc&expires=1"
+        for (audioURL, accepted) in [
+            (bunny, true),
+            ("https://project.supabase.co/storage/v1/object/sign/audio", true),
+            ("https://evil.example/voice-generation-results/u/audio.mp3?token=HS256-abc", false),
+            ("https://x5generations.b-cdn.net/video-generation-results/u/1/result.mp4?token=HS256-abc", false),
+            ("https://x5generations.b-cdn.net/voice-generation-results/u/explicit/h/1/audio.mp3", false),
+            ("http://x5generations.b-cdn.net/voice-generation-results/u/audio.mp3?token=HS256-abc", false)
+        ] {
+            let service = makeService(
+                recorder: VoiceGenerationRequestRecorder()
+            ) { request in
+                (
+                    Self.response(for: request, statusCode: 200),
+                    Data(
+                        """
+                        {
+                          "audio_url": "\(audioURL)",
+                          "audio_url_expires_at": "2026-12-11T12:15:00.000Z",
+                          "credits_remaining": 940,
+                          "cost_credits": 30,
+                          "voice": "Russian_BrightHeroine",
+                          "model": "speech-2.8-turbo",
+                          "replayed": true
+                        }
+                        """.utf8
+                    )
+                )
+            }
+            do {
+                let result = try await service.generate(
+                    text: "Озвучь этот текст",
+                    voice: .aria,
+                    stability: .balanced,
+                    speed: 1,
+                    languageCode: "ru",
+                    requestID: "22222222-2222-4222-8222-222222222222",
+                    accessToken: "access-token"
+                )
+                XCTAssertTrue(accepted, audioURL)
+                XCTAssertEqual(result.audioURL.absoluteString, audioURL)
+            } catch {
+                XCTAssertFalse(accepted, audioURL)
+                XCTAssertEqual(
+                    error as? VoiceGenerationServiceError,
+                    .invalidResponse
+                )
+            }
+        }
+    }
+
+    func testSharePreparationAcceptsSignedBunnyAudio() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [VoiceGenerationURLProtocol.self]
+        let mp3 = Data([0x49, 0x44, 0x33, 0x04, 0x00, 0x00])
+        VoiceGenerationURLProtocol.handler = { request in
+            (
+                Self.response(
+                    for: request,
+                    statusCode: 200,
+                    headers: ["Content-Type": "audio/mpeg"]
+                ),
+                mp3
+            )
+        }
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = VoiceGenerationShareFileService(
+            session: URLSession(configuration: configuration),
+            baseURL: URL(string: "https://project.supabase.co")!,
+            directory: root
+        )
+        let requestID = "22222222-2222-4222-8222-222222222222"
+
+        let fileURL = try await service.prepare(
+            audioURL: URL(
+                string: "https://x5generations.b-cdn.net/voice-generation-results/u/explicit/h/1/audio.mp3?token=HS256-abc&expires=1"
+            )!,
+            requestID: requestID
+        )
+        XCTAssertEqual(try Data(contentsOf: fileURL), mp3)
+        service.remove(fileURL)
+
+        do {
+            _ = try await service.prepare(
+                audioURL: URL(
+                    string: "https://evil.example/voice-generation-results/a.mp3?token=HS256-abc"
+                )!,
+                requestID: requestID
+            )
+            XCTFail("Expected invalid URL")
+        } catch {
+            XCTAssertEqual(
+                error as? VoiceGenerationShareFileError,
+                .invalidURL
+            )
+        }
+    }
+
     private func makeService(
         recorder: VoiceGenerationRequestRecorder,
         sleeper: @escaping (UInt64) async throws -> Void = { _ in },

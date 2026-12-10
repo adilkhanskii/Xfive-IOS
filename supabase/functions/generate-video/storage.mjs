@@ -123,11 +123,16 @@ export class VideoStorage {
 
   /** @param {string} path @param {{inBunny?: boolean}} [options] */
   async signResult(path, { inBunny = false } = {}) {
-    if (inBunny) return await this.#signBunny(path);
+    // iOS 1.1.22 сохраняет видео только по ссылке Supabase: пока N > 0 и
+    // копия там не удалена — отдаём её, иначе Bunny.
+    const supabaseFirst = inBunny &&
+      this.generationStorage().prefersSupabaseCopy(RESULT_BUCKET);
+    if (inBunny && !supabaseFirst) return await this.#signBunny(path);
     return await this.#sign(
       RESULT_BUCKET,
       path,
       VIDEO_RESULT_SIGNED_URL_TTL_SECONDS,
+      supabaseFirst,
     );
   }
 
@@ -206,7 +211,7 @@ export class VideoStorage {
     }
   }
 
-  async #sign(bucket, path, expiresIn) {
+  async #sign(bucket, path, expiresIn, bunnyIfMissing = false) {
     const response = await this.fetchImpl(
       `${this.supabaseUrl}/storage/v1/object/sign/${bucket}/${
         encodePath(path)
@@ -222,8 +227,11 @@ export class VideoStorage {
     );
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) {
-      // Готовое видео уже в Bunny, а метка в галерее ещё не переставлена.
+      // Готовое видео уже в Bunny: метка в галерее ещё не переставлена или
+      // копию в Supabase уже удалили (bunnyIfMissing — строка с меткой bunny-).
+      const missing = response.status === 400 || response.status === 404;
       if (
+        (bunnyIfMissing && missing) ||
         shouldFallBackToBunny(
           response.status,
           bucket,

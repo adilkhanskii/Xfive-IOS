@@ -80,7 +80,9 @@ class ReleaseVersionSourceTests(unittest.TestCase):
         # 03.11: 1.1.20 (270) в продаже → 1.1.21 (271): Meta SDK (ATT) + начисление кредитов владельцем.
         # 20.11: TestFlight 1.1.23 (275) — кнопка «Пожаловаться» под результатами ИИ;
         # цель ревью пока 1.1.22 (274), меняем при отправке в Apple.
-        self.assertEqual(runtime_build_number, "275")
+        # 11.12: 1.1.23 (276) — голос и видео принимают ссылки Bunny CDN (этап 2б);
+        # 275 в Apple не отправлялась, цель ревью по-прежнему 1.1.22 (274).
+        self.assertEqual(runtime_build_number, "276")
         self.assertEqual(fastlane_version, review_version)
         self.assertIn(
             f"Version {review_version} build 274",

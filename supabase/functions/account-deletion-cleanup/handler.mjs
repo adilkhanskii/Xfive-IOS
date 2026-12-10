@@ -1,5 +1,16 @@
+import {
+  deleteBunnyObjects,
+  GENERATION_RESULT_BUCKETS,
+  VOICE_SAMPLE_BUCKET,
+} from "../_shared/generation-storage.mjs";
+
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+// Все пути в Bunny начинаются с <user_id>/: картинки, голос, видео, образцы.
+const BUNNY_USER_BUCKETS = Object.freeze([
+  ...GENERATION_RESULT_BUCKETS,
+  VOICE_SAMPLE_BUCKET,
+]);
 const PATH_LIMIT = 100;
 const MAXIMUM_PAGES_PER_INVOCATION = 2;
 const VOICE_OBJECT_PATTERN =
@@ -51,6 +62,10 @@ export function createAccountDeletionCleanupHandler(deps) {
         maximumPages: MAXIMUM_PAGES_PER_INVOCATION,
       });
       const deletedCount = cleanup.deletedCount;
+      // Файлы в Bunny (голос, видео, картинки, образцы голоса) — папки
+      // <бакет>/<user_id>/ целиком; в каждом проходе, раз генерация могла
+      // закончиться позже. Сбой — повтор через release, как у Supabase.
+      if (cleanup.complete) await deps.deleteBunnyUserFiles?.(userID);
       if (!cleanup.complete) {
         const released = await deps.releaseJob({
           p_user_id: userID,
@@ -185,6 +200,33 @@ export async function deleteVoiceObjectBatch({
     }
   }
   return { deletedCount, complete: false };
+}
+
+/**
+ * Удаляет в Bunny папку <бакет>/<user_id>/ целиком в каждом бакете (404 —
+ * уже пусто). Без секретов Bunny — ничего, как до Bunny.
+ * @param {{storage: {bunny: Record<string, string> | null}, userID: string, fetchImpl?: typeof fetch}} input
+ */
+export async function deleteBunnyUserFolders({
+  storage,
+  userID,
+  fetchImpl = fetch,
+}) {
+  if (!storage?.bunny) return 0;
+  const user = String(userID || "").toLowerCase();
+  if (!UUID_PATTERN.test(user)) {
+    throw new Error("account_deletion_user_invalid");
+  }
+  for (const bucket of BUNNY_USER_BUCKETS) {
+    await deleteBunnyObjects({
+      config: storage.bunny,
+      bucket,
+      paths: [user],
+      directories: true,
+      fetchImpl,
+    });
+  }
+  return BUNNY_USER_BUCKETS.length;
 }
 
 function createLeaseToken() {

@@ -30,6 +30,9 @@ on:
       - "supabase/functions/_shared/generation-storage.mjs"
       - "supabase/functions/_shared/generation-storage-migration*.mjs"
       - "supabase/functions/migrate-generation-storage/**"
+      - "supabase/migrations/*generation_storage*.sql"
+      - "supabase/rollback/*generation_storage*.sql"
+      - "supabase/tests/generation_storage_age_out_contract_test.mjs"
       - "supabase/scripts/**"
       - "supabase/functions/voice-generation-webhook/**"
       - "supabase/functions/account-deletion-cleanup/**"
@@ -350,7 +353,8 @@ jobs:
             supabase/functions/_shared/generation-storage.test.mjs \
             supabase/functions/_shared/generation-storage-migration.test.mjs \
             supabase/functions/_shared/voice-sleep.test.mjs \
-            supabase/functions/migrate-generation-storage/*.test.mjs
+            supabase/functions/migrate-generation-storage/*.test.mjs \
+            supabase/tests/generation_storage_age_out_contract_test.mjs
 
       - name: Verify Bunny Stream course video functions
         run: |
