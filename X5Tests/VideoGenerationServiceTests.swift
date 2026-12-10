@@ -764,6 +764,76 @@ final class VideoGenerationServiceTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: valid.path))
     }
 
+    // Этап 2б: старое видео может прийти ссылкой Bunny CDN (зона из ссылки).
+    func testSignedBunnyResultIsTrustedOnlyForVideoBucketWithToken() {
+        let supabaseHost = "project.supabase.co"
+        for raw in [
+            "https://x5generations.b-cdn.net/video-generation-results/u/j/result.mp4?token=HS256-abc&expires=1",
+            "https://project.supabase.co/storage/v1/object/sign/video-generation-results/u/j/result.mp4?token=t"
+        ] {
+            XCTAssertTrue(
+                VideoGenerationResultFileService.isTrustedSignedResultURL(
+                    URL(string: raw)!,
+                    expectedHost: supabaseHost
+                ),
+                raw
+            )
+        }
+        for raw in [
+            "https://x5generations.b-cdn.net/video-generation-results/u/j/result.mp4",
+            "https://x5generations.b-cdn.net/voice-generation-results/u/a.mp3?token=HS256-abc",
+            "https://b-cdn.net/video-generation-results/u/j/result.mp4?token=HS256-abc",
+            "https://x5generations.b-cdn.net.evil.example/video-generation-results/u/j/result.mp4?token=HS256-abc",
+            "http://x5generations.b-cdn.net/video-generation-results/u/j/result.mp4?token=HS256-abc",
+            "https://x5generations.b-cdn.net:8443/video-generation-results/u/j/result.mp4?token=HS256-abc"
+        ] {
+            XCTAssertFalse(
+                VideoGenerationResultFileService.isTrustedSignedResultURL(
+                    URL(string: raw)!,
+                    expectedHost: supabaseHost
+                ),
+                raw
+            )
+        }
+    }
+
+    func testBunnyResultIsDownloadedToControlledLocalFile() async throws {
+        let mp4 = Data([0, 0, 0, 12]) + Data("ftypisom".utf8)
+        let bunnyHost = "x5-test-\(UUID().uuidString.lowercased()).b-cdn.net"
+        VideoGenerationURLProtocol.register(handler: { request in
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: [
+                    "Content-Type": "video/mp4",
+                    "Content-Length": "\(mp4.count)"
+                ]
+            )!
+            return (response, mp4)
+        }, forHost: bunnyHost)
+        addTeardownBlock {
+            VideoGenerationURLProtocol.unregister(host: bunnyHost)
+        }
+        let setup = makeResultFileService { _ in
+            XCTFail("Supabase must not be called for a Bunny result")
+            throw URLError(.badURL)
+        }
+        let jobID = "11111111-1111-4111-8111-111111111111"
+
+        let localURL = try await setup.service.prepare(
+            resultURL: URL(
+                string: "https://\(bunnyHost)/video-generation-results/user/\(jobID)/result.mp4?token=HS256-abc&expires=1"
+            )!,
+            jobID: jobID
+        )
+
+        XCTAssertEqual(localURL.deletingLastPathComponent(), setup.directory)
+        XCTAssertEqual(try Data(contentsOf: localURL), mp4)
+        setup.service.cleanup(localURL)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: localURL.path))
+    }
+
     private func makeService(
         recorder: VideoGenerationRequestRecorder,
         handler: @escaping (URLRequest) throws -> (HTTPURLResponse, Data)

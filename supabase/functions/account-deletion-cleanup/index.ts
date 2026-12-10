@@ -1,5 +1,9 @@
 import { VoiceGenerationBackend } from "../generate-voice/backend.mjs";
-import { createAccountDeletionCleanupHandler } from "./handler.mjs";
+import {
+  createAccountDeletionCleanupHandler,
+  deleteBunnyUserFolders,
+} from "./handler.mjs";
+import { readGenerationStorage } from "../_shared/generation-storage.mjs";
 
 const supabaseURL = requiredEnvironment("SUPABASE_URL");
 const serviceRoleKey = requiredEnvironment("SUPABASE_SERVICE_ROLE_KEY");
@@ -24,6 +28,12 @@ Deno.serve(createAccountDeletionCleanupHandler({
   releaseJob: (parameters: Record<string, unknown>) =>
     backend.rpc("release_account_deletion_job", parameters),
   deletePaths,
+  // Файлы пользователя в Bunny (голос, видео, картинки, образцы голоса).
+  deleteBunnyUserFiles: (userID: string) =>
+    deleteBunnyUserFolders({
+      storage: readGenerationStorage((name: string) => Deno.env.get(name)),
+      userID,
+    }),
 }));
 
 async function deletePaths(paths: string[]): Promise<void> {

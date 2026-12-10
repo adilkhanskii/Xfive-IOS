@@ -2,7 +2,8 @@
 // (supabase/scripts/migrate-generation-storage-to-bunny.mjs) и Edge Function
 // migrate-generation-storage, поэтому лежит в _shared и без node:crypto —
 // один код в Deno и в node. DELETE здесь нет и быть не должно: копию в
-// Supabase удаляют отдельно, по «да» владельца.
+// Supabase удаляет только migrate-generation-storage по отдельному флагу
+// GENERATION_STORAGE_DELETE_SUPABASE_COPY («да» владельца).
 
 import {
   downloadBunnyObject,
@@ -37,7 +38,7 @@ export function classifyObject(row) {
   return "move";
 }
 
-async function sha256InBunny({ bunny, row, stat, fetchImpl }) {
+export async function sha256InBunny({ bunny, row, stat, fetchImpl }) {
   if (stat.sha256) return stat.sha256;
   const response = await downloadBunnyObject({
     config: bunny,
@@ -82,7 +83,7 @@ async function reconcileFromBunny({
   return { status: "reconciled", switched };
 }
 
-async function downloadSupabaseObject({
+export async function downloadSupabaseObject({
   supabaseURL,
   serviceKey,
   row,

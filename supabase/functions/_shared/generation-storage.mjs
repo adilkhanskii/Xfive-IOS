@@ -14,12 +14,23 @@ export const GENERATION_RESULT_BUCKETS = Object.freeze([
   "video-generation-results",
 ]);
 
-// Голос и видео по умолчанию не переносим: iOS (VoiceGenerationService,
-// VideoGenerationResultFileService) и сайт (elevenlabsService,
-// videoGenerationService) принимают ссылки только с хоста Supabase.
+// Голос и видео по умолчанию не переносим: iOS до 1.1.23 (276)
+// (VoiceGenerationService, VideoGenerationResultFileService) принимает ссылки
+// только с хоста Supabase. Включаются явно в GENERATION_STORAGE_BUNNY_BUCKETS.
 export const DEFAULT_BUNNY_BUCKETS = Object.freeze([
   "image-generation-results",
 ]);
+
+// Голос и видео: свежий результат первые N дней лежит в Supabase
+// (GENERATION_STORAGE_SUPABASE_DAYS, по умолчанию 14) — старые iPhone получают
+// привычную ссылку. Старше N дней переносит ночная задача
+// migrate-generation-storage. N = 0 — новые сразу в Bunny, как картинки.
+export const SUPABASE_FIRST_BUCKETS = Object.freeze([
+  "voice-generation-results",
+  "video-generation-results",
+]);
+export const DEFAULT_SUPABASE_DAYS = 14;
+const MAX_SUPABASE_DAYS = 365;
 
 export const BUNNY_BUCKET_PREFIX = "bunny-";
 
@@ -144,6 +155,14 @@ function parseScope(raw) {
   return buckets.length ? [...new Set(buckets)] : [...DEFAULT_BUNNY_BUCKETS];
 }
 
+/** @param {string} raw */
+function parseSupabaseDays(raw) {
+  // Пусто или мусор — 14: ошибка в настройке не должна ломать старые iPhone.
+  return /^\d{1,3}$/.test(raw)
+    ? Math.min(MAX_SUPABASE_DAYS, Number(raw))
+    : DEFAULT_SUPABASE_DAYS;
+}
+
 function defaultEnvironment(name) {
   return globalThis.Deno?.env?.get?.(name);
 }
@@ -166,13 +185,25 @@ export function readGenerationStorage(getEnv = defaultEnvironment) {
   });
   const requested = read("GENERATION_STORAGE").toLowerCase() === "bunny";
   const scope = parseScope(read("GENERATION_STORAGE_BUNNY_BUCKETS"));
+  const supabaseDays = parseSupabaseDays(
+    read("GENERATION_STORAGE_SUPABASE_DAYS"),
+  );
+  // N > 0: голос и видео сначала в Supabase, в Bunny их переносит ночная задача.
+  const keepsInSupabase = (bucket) =>
+    supabaseDays > 0 && SUPABASE_FIRST_BUCKETS.includes(baseBucketOf(bucket));
   return Object.freeze({
     bunny,
     // Флаг включён, а секретов нет: пишем по-старому в Supabase и громко логируем.
     misconfigured: requested && bunny === null,
+    supabaseDays,
     /** @param {string} bucket */
     writesToBunny: (bucket) =>
-      requested && bunny !== null && scope.includes(bucket),
+      requested && bunny !== null && scope.includes(bucket) &&
+      !keepsInSupabase(bucket),
+    // Пока N > 0, iPhone 1.1.22 ещё в ходу: для перенесённого голоса/видео
+    // отдаём ссылку на копию в Supabase, пока её не удалили.
+    /** @param {string} bucket */
+    prefersSupabaseCopy: keepsInSupabase,
     // Файл без метки bunny- может лежать в Bunny только для бакетов из scope:
     // для остальных запасной путь не включаем, ответы как раньше.
     /** @param {string} bucket */

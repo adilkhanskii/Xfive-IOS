@@ -4,9 +4,11 @@ import test from "node:test";
 
 import {
   createAccountDeletionCleanupHandler,
+  deleteBunnyUserFolders,
   deleteRefundedVoiceOrphans,
   deleteVoiceObjectBatch,
 } from "./handler.mjs";
+import { readGenerationStorage } from "../_shared/generation-storage.mjs";
 
 const userID = "11111111-1111-4111-8111-111111111111";
 const secret = "s".repeat(64);
@@ -216,4 +218,108 @@ test("refunded orphan cleanup rejects any non-ledger object path", async () => {
     /path_invalid/,
   );
   assert.equal(deleteCalls, 0);
+});
+
+// Bunny: голос, видео, картинки и образцы голоса удаляются папкой <user_id>/.
+function bunnyDeps(phase, calls, bunny = async () => calls.push("bunny")) {
+  return {
+    cronSecret: secret,
+    claimJob: async () => ({ status: "claimed", user_id: userID, phase }),
+    listPaths: async ({ p_after_name }) => ({
+      status: "ok",
+      paths: p_after_name ? [] : [`${userID}/explicit/a/1/audio.mp3`],
+    }),
+    deletePaths: async () => calls.push("supabase"),
+    deleteBunnyUserFiles: async (id) => {
+      assert.equal(id, userID);
+      return await bunny();
+    },
+    finalizeAccount: async () => {
+      calls.push("finalize");
+      return { status: "post_cleanup_scheduled" };
+    },
+    recordCleanupPass: async () => {
+      calls.push("record");
+      return { status: "scheduled" };
+    },
+    releaseJob: async (parameters) => {
+      calls.push(["release", parameters.p_error_code]);
+      return { status: "released" };
+    },
+  };
+}
+
+test("Bunny files go after Supabase and before auth finalization", async () => {
+  const calls = [];
+  const response = await createAccountDeletionCleanupHandler(
+    bunnyDeps("pre_cleanup", calls),
+  )(request());
+  assert.equal(response.status, 200);
+  assert.deepEqual(calls, ["supabase", "bunny", "finalize"]);
+});
+
+test("every post-cleanup pass deletes Bunny folders again", async () => {
+  const calls = [];
+  const response = await createAccountDeletionCleanupHandler(
+    bunnyDeps("post_cleanup", calls),
+  )(request());
+  assert.equal(response.status, 200);
+  assert.deepEqual(calls, ["supabase", "bunny", "record"]);
+});
+
+test("Bunny failure releases the job for a retry and never finalizes", async () => {
+  const calls = [];
+  const response = await createAccountDeletionCleanupHandler(
+    bunnyDeps("pre_cleanup", calls, async () => {
+      throw new Error("generation_bunny_delete_failed_500");
+    }),
+  )(request());
+  assert.equal(response.status, 503);
+  assert.deepEqual(calls, [
+    "supabase",
+    ["release", "generation_bunny_delete_failed_500"],
+  ]);
+});
+
+test("Bunny folders: one recursive DELETE per bucket, nothing without secrets", async () => {
+  const urls = [];
+  const fetchImpl = async (url, init = {}) => {
+    urls.push(`${init.method} ${url}`);
+    return new Response("", { status: urls.length === 1 ? 404 : 200 });
+  };
+  const storage = readGenerationStorage((name) =>
+    ({
+      BUNNY_STORAGE_ZONE: "x5-generations",
+      BUNNY_STORAGE_KEY: "storage-password",
+      BUNNY_STORAGE_HOST: "storage.bunnycdn.com",
+      BUNNY_STORAGE_CDN_HOST: "x5-generations.b-cdn.net",
+      BUNNY_STORAGE_TOKEN_KEY: "token-key",
+    })[name]
+  );
+  const count = await deleteBunnyUserFolders({
+    storage,
+    userID: userID.toUpperCase(),
+    fetchImpl,
+  });
+  assert.equal(count, 4);
+  const zone = "https://storage.bunnycdn.com/x5-generations";
+  assert.deepEqual(urls, [
+    `DELETE ${zone}/image-generation-results/${userID}/`,
+    `DELETE ${zone}/voice-generation-results/${userID}/`,
+    `DELETE ${zone}/video-generation-results/${userID}/`,
+    `DELETE ${zone}/voice-samples/${userID}/`,
+  ]);
+
+  urls.length = 0;
+  const off = readGenerationStorage(() => "");
+  assert.equal(
+    await deleteBunnyUserFolders({ storage: off, userID, fetchImpl }),
+    0,
+  );
+  assert.deepEqual(urls, []);
+  await assert.rejects(
+    deleteBunnyUserFolders({ storage, userID: "../x", fetchImpl }),
+    /account_deletion_user_invalid/,
+  );
+  assert.deepEqual(urls, []);
 });

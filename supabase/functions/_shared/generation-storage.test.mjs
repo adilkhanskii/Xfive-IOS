@@ -145,14 +145,58 @@ test("flag switch: GENERATION_STORAGE=bunny moves only images by default", () =>
   assert.equal(storage.writesToBunny("voice-generation-results"), false);
   assert.equal(storage.writesToBunny("video-generation-results"), false);
 
+  // N = 0 (все iPhone обновлены): голос и видео тоже сразу в Bunny.
   const all = readGenerationStorage(envOf({
     ...bunnyEnv,
     GENERATION_STORAGE: "bunny",
     GENERATION_STORAGE_BUNNY_BUCKETS: "image, voice,video-generation-results",
+    GENERATION_STORAGE_SUPABASE_DAYS: "0",
   }));
   for (const bucket of GENERATION_RESULT_BUCKETS) {
     assert.equal(all.writesToBunny(bucket), true);
   }
+});
+
+test("voice/video: fresh results stay in Supabase for N days (14 by default)", () => {
+  const scope = {
+    ...bunnyEnv,
+    GENERATION_STORAGE: "bunny",
+    GENERATION_STORAGE_BUNNY_BUCKETS: "image,voice,video",
+  };
+  const byDefault = readGenerationStorage(envOf(scope));
+  assert.equal(byDefault.supabaseDays, 14);
+  assert.equal(byDefault.writesToBunny("image-generation-results"), true);
+  for (
+    const bucket of ["voice-generation-results", "video-generation-results"]
+  ) {
+    // Пишем в Supabase, но перенос (mayBeInBunny) разрешён.
+    assert.equal(byDefault.writesToBunny(bucket), false);
+    assert.equal(byDefault.mayBeInBunny(bucket), true);
+    assert.equal(byDefault.prefersSupabaseCopy(bucket), true);
+    assert.equal(byDefault.prefersSupabaseCopy(bunnyAliasFor(bucket)), true);
+  }
+  assert.equal(
+    byDefault.prefersSupabaseCopy("image-generation-results"),
+    false,
+  );
+
+  const days = (value) =>
+    readGenerationStorage(
+      envOf({ ...scope, GENERATION_STORAGE_SUPABASE_DAYS: value }),
+    ).supabaseDays;
+  assert.equal(days("7"), 7);
+  assert.equal(days(" 0 "), 0);
+  assert.equal(days("999"), 365);
+  // Мусор в настройке — безопасные 14, а не «сразу в Bunny».
+  for (const junk of ["", "-1", "abc", "1.5", "7d"]) {
+    assert.equal(days(junk), 14);
+  }
+
+  const zero = readGenerationStorage(
+    envOf({ ...scope, GENERATION_STORAGE_SUPABASE_DAYS: "0" }),
+  );
+  assert.equal(zero.writesToBunny("voice-generation-results"), true);
+  assert.equal(zero.prefersSupabaseCopy("voice-generation-results"), false);
 });
 
 test("voice-samples: off by default, only an explicit list item turns it on", () => {

@@ -49,10 +49,12 @@ test("without the flag the video result goes to Supabase exactly as before", asy
 });
 
 test("with video in the Bunny scope the result is PUT to the zone and signed by the CDN", async () => {
+  // N = 0: новые видео сразу в Bunny (когда старых iPhone не осталось).
   const env = {
     ...bunnyEnv,
     GENERATION_STORAGE: "bunny",
     GENERATION_STORAGE_BUNNY_BUCKETS: "image,video",
+    GENERATION_STORAGE_SUPABASE_DAYS: "0",
   };
   const { storage, calls } = recordingStorage(env);
   const stored = await storage.storeResult({ userId, jobId, bytes: mp4 });
@@ -92,4 +94,56 @@ test("a Supabase 400 for a video result falls back to Bunny only with video in t
       /video_storage_sign_failed_400/,
     );
   }
+});
+
+test("default 14 days: video in scope is still written to Supabase", async () => {
+  const env = {
+    ...bunnyEnv,
+    GENERATION_STORAGE: "bunny",
+    GENERATION_STORAGE_BUNNY_BUCKETS: "image,video",
+  };
+  const { storage, calls } = recordingStorage(env);
+  const stored = await storage.storeResult({ userId, jobId, bytes: mp4 });
+  assert.equal(stored.storage, undefined);
+  assert.deepEqual(calls, [{
+    url:
+      `https://project.supabase.co/storage/v1/object/video-generation-results/${userId}/${jobId}/result.mp4`,
+    method: "POST",
+  }]);
+});
+
+test("while N > 0 a moved video is signed from the Supabase copy, without it — Bunny", async () => {
+  const path = `${userId}/${jobId}/result.mp4`;
+  // Копия ещё в Supabase: iPhone 1.1.22 сохраняет видео по ссылке Supabase.
+  const kept = recordingStorage(bunnyEnv);
+  const signed = await kept.storage.signResult(path, { inBunny: true });
+  assert.equal(
+    signed.signedUrl,
+    "https://project.supabase.co/storage/v1/object/sign/x?token=t",
+  );
+  assert.equal(kept.calls[0].method, "POST");
+
+  // Копию удалили — Bunny, даже без video в scope (метка bunny- уже стоит).
+  for (const status of [400, 404]) {
+    const deleted = new VideoStorage({
+      supabaseUrl: "https://project.supabase.co",
+      serviceKey: "service-secret",
+      generationStorage: storageFor(bunnyEnv),
+      fetchImpl: async () => Response.json({}, { status }),
+    });
+    const fallback = await deleted.signResult(path, { inBunny: true });
+    assert.match(fallback.signedUrl, /^https:\/\/x5-generations\.b-cdn\.net\//);
+  }
+
+  // Другие ошибки Supabase не маскируем ссылкой Bunny.
+  const broken = new VideoStorage({
+    supabaseUrl: "https://project.supabase.co",
+    serviceKey: "service-secret",
+    generationStorage: storageFor(bunnyEnv),
+    fetchImpl: async () => Response.json({}, { status: 500 }),
+  });
+  await assert.rejects(
+    broken.signResult(path, { inBunny: true }),
+    /video_storage_sign_failed_500/,
+  );
 });
