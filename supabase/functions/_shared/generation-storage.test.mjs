@@ -155,6 +155,46 @@ test("flag switch: GENERATION_STORAGE=bunny moves only images by default", () =>
   }
 });
 
+test("voice-samples: off by default, only an explicit list item turns it on", () => {
+  const imagesOnly = readGenerationStorage(
+    envOf({ ...bunnyEnv, GENERATION_STORAGE: "bunny" }),
+  );
+  assert.equal(imagesOnly.writesToBunny("voice-samples"), false);
+  assert.equal(imagesOnly.mayBeInBunny("voice-samples"), false);
+  // "voice" — это результаты озвучки, не образцы голосов.
+  const voiceResults = readGenerationStorage(envOf({
+    ...bunnyEnv,
+    GENERATION_STORAGE: "bunny",
+    GENERATION_STORAGE_BUNNY_BUCKETS: "image,voice",
+  }));
+  assert.equal(voiceResults.writesToBunny("voice-samples"), false);
+
+  const scope = "image-generation-results, voice-samples";
+  const on = readGenerationStorage(envOf({
+    ...bunnyEnv,
+    GENERATION_STORAGE: "bunny",
+    GENERATION_STORAGE_BUNNY_BUCKETS: scope,
+  }));
+  assert.equal(on.writesToBunny("voice-samples"), true);
+  assert.equal(on.writesToBunny("image-generation-results"), true);
+  // Флаг снят, список оставлен: пишем в Supabase, но читаем перенесённое.
+  const rollback = readGenerationStorage(envOf({
+    ...bunnyEnv,
+    GENERATION_STORAGE_BUNNY_BUCKETS: scope,
+  }));
+  assert.equal(rollback.writesToBunny("voice-samples"), false);
+  assert.equal(rollback.mayBeInBunny("voice-samples"), true);
+
+  const samplePath = `${userID}/AbCdEf0123456789.mp3`;
+  assert.equal(
+    bunnyObjectKey("voice-samples", samplePath),
+    `voice-samples/${samplePath}`,
+  );
+  // Образцы — не галерея: ни метки bunny-, ни запасного пути генераций.
+  assert.throws(() => bunnyAliasFor("voice-samples"), /bucket_invalid/);
+  assert.equal(shouldFallBackToBunny(404, "voice-samples", on), false);
+});
+
 test("flag without valid secrets falls back to Supabase and reports it", () => {
   const missing = readGenerationStorage(envOf({ GENERATION_STORAGE: "bunny" }));
   assert.equal(missing.bunny, null);

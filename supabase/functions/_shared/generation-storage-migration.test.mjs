@@ -37,6 +37,7 @@ function fakeWorld({
   bunnyHas = null,
   supabaseBytes = bytes,
   withChecksum = true,
+  objectName = "0.png",
 } = {}) {
   const calls = [];
   let stored = bunnyHas;
@@ -57,7 +58,7 @@ function fakeWorld({
       if (!listing) return new Response(stored);
       const digest = createHash("sha256").update(stored).digest("hex");
       return Response.json([{
-        ObjectName: "0.png",
+        ObjectName: objectName,
         IsDirectory: false,
         Length: stored.byteLength,
         Checksum: withChecksum ? digest.toUpperCase() : null,
@@ -176,4 +177,28 @@ test("classification keeps trend videos and orphans out of the default run", () 
     classifyObject({ ...row, in_supabase: false }),
     "not_in_supabase",
   );
+});
+
+test("voice sample: copied and verified, no gallery row to switch", async () => {
+  // Образец голоса: asset_id — id строки user_voices, строки галереи нет.
+  const voiceRow = {
+    ...row,
+    bucket: "voice-samples",
+    path: `${userID}/VoiceAAAA1.mp3`,
+    sha256: null,
+  };
+  const world = fakeWorld({ objectName: "VoiceAAAA1.mp3" });
+  const outcome = await migrateObject({ ...context, row: voiceRow, ...world });
+  assert.deepEqual(outcome, { status: "copied", sha256, switched: 0 });
+  assert.equal(world.calls.some((call) => call.startsWith("PATCH")), false);
+  assert.equal(world.calls.some((call) => call.startsWith("DELETE")), false);
+
+  // Записан сразу в Bunny (флаг включён): в Supabase нет — пропускаем.
+  const missing = { ...voiceRow, in_supabase: false, size: 0 };
+  const inBunny = fakeWorld({ bunnyHas: bytes, objectName: "VoiceAAAA1.mp3" });
+  assert.deepEqual(
+    await migrateObject({ ...context, row: missing, ...inBunny }),
+    { status: "already_in_bunny" },
+  );
+  assert.deepEqual(inBunny.calls, ["GET storage.bunnycdn.com list"]);
 });

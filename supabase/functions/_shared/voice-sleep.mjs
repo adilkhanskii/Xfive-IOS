@@ -4,7 +4,18 @@
 // не использованный голос X5 (удаляем у провайдера), будим нужный из записи.
 // Чужие голоса аккаунта ElevenLabs (не из X5) не трогаем никогда.
 
-export const VOICE_SAMPLE_BUCKET = "voice-samples";
+import {
+  deleteBunnyObjects,
+  downloadBunnyObject,
+  readGenerationStorage,
+  uploadBunnyObject,
+  VOICE_SAMPLE_BUCKET,
+} from "./generation-storage.mjs";
+import { sha256Hex } from "./generation-storage-migration.mjs";
+
+export { VOICE_SAMPLE_BUCKET };
+// Без явного generationStorage — только Supabase, как до Bunny.
+const NO_BUNNY = readGenerationStorage(() => "");
 // Голос, которым озвучивали последние 5 минут, не усыпляем.
 export const VOICE_IDLE_SECONDS = 300;
 // Сколько голосов максимум усыпим ради одного места (защита от цикла).
@@ -53,21 +64,59 @@ export function sampleType(path) {
   }[ext] || "audio/mpeg";
 }
 
-/** Хранилище записей через Storage REST с ключом service_role. */
+/**
+ * Хранилище записей: Supabase Storage REST (service_role) и, если voice-samples
+ * включён в GENERATION_STORAGE_BUNNY_BUCKETS, Bunny Storage. Supabase-копии
+ * старых записей не трогаем: читаем Bunny, нет там — Supabase.
+ */
 export class VoiceSampleStorage {
-  constructor({ supabaseURL, serviceRoleKey, fetchImpl = fetch }) {
+  constructor({
+    supabaseURL,
+    serviceRoleKey,
+    fetchImpl = fetch,
+    generationStorage = () => NO_BUNNY,
+  }) {
     this.root = `${
       String(supabaseURL || "").replace(/\/+$/, "")
     }/storage/v1/object`;
     this.key = String(serviceRoleKey || "").trim();
     this.fetchImpl = fetchImpl;
+    // Флаг читаем на каждый вызов: смена секрета не требует передеплоя.
+    this.generationStorage = generationStorage;
   }
 
   #headers(extra = {}) {
     return { apikey: this.key, Authorization: `Bearer ${this.key}`, ...extra };
   }
 
+  #bunny() {
+    const storage = this.generationStorage();
+    return {
+      config: storage.bunny,
+      writes: storage.writesToBunny(VOICE_SAMPLE_BUCKET),
+      reads: storage.mayBeInBunny(VOICE_SAMPLE_BUCKET),
+    };
+  }
+
   async upload(path, bytes, type) {
+    const bunny = this.#bunny();
+    if (bunny.writes) {
+      try {
+        // Новые записи — только в Bunny, чтобы Supabase-хранилище не росло.
+        await uploadBunnyObject({
+          config: bunny.config,
+          bucket: VOICE_SAMPLE_BUCKET,
+          path,
+          bytes,
+          sha256: await sha256Hex(bytes),
+          fetchImpl: this.fetchImpl,
+        });
+        return;
+      } catch {
+        // Bunny не принял — пишем по-старому в Supabase: чтение и удаление
+        // смотрят оба места, запись голоса не теряется.
+      }
+    }
     const response = await this.fetchImpl(
       `${this.root}/${VOICE_SAMPLE_BUCKET}/${path}`,
       {
@@ -81,6 +130,21 @@ export class VoiceSampleStorage {
   }
 
   async download(path) {
+    const bunny = this.#bunny();
+    if (bunny.reads) {
+      try {
+        const found = await downloadBunnyObject({
+          config: bunny.config,
+          bucket: VOICE_SAMPLE_BUCKET,
+          path,
+          fetchImpl: this.fetchImpl,
+        });
+        return new Uint8Array(await found.arrayBuffer());
+      } catch {
+        // 404 — старая запись, ещё не перенесена; сбой Bunny — тоже идём
+        // в Supabase: там лежат все записи до включения флага.
+      }
+    }
     const response = await this.fetchImpl(
       `${this.root}/authenticated/${VOICE_SAMPLE_BUCKET}/${path}`,
       { headers: this.#headers() },
@@ -93,6 +157,17 @@ export class VoiceSampleStorage {
   }
 
   async remove(path) {
+    const bunny = this.#bunny();
+    if (bunny.reads) {
+      // Запись может быть в обоих местах (перенос не удаляет Supabase-копию).
+      // Ошибка Bunny не мешает удалить голос — как и раньше с Supabase.
+      await deleteBunnyObjects({
+        config: bunny.config,
+        bucket: VOICE_SAMPLE_BUCKET,
+        paths: [path],
+        fetchImpl: this.fetchImpl,
+      }).catch(() => null);
+    }
     const response = await this.fetchImpl(
       `${this.root}/${VOICE_SAMPLE_BUCKET}`,
       {

@@ -1,9 +1,12 @@
+// deno-lint-ignore-file require-await
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readGenerationStorage } from "./generation-storage.mjs";
 import {
   createVoiceSleeper,
   sampleType,
   voiceSamplePath,
+  VoiceSampleStorage,
 } from "./voice-sleep.mjs";
 
 const USER = "11111111-2222-4333-8444-555555555555";
@@ -248,4 +251,163 @@ test("sample path and type helpers match the DB check", () => {
   );
   assert.equal(sampleType(path), "audio/mp4");
   assert.equal(sampleType(`${USER}/x.webm`), "audio/webm");
+});
+
+// ── Хранилище записей: Supabase (как было) и Bunny по флагу ──
+
+const SUPABASE = "https://project.supabase.co";
+const OBJECTS = `${SUPABASE}/storage/v1/object`;
+const BUNNY = "https://storage.bunnycdn.com/x5-generations/voice-samples";
+const SAMPLE = `${USER}/VoiceAAAA1.mp3`;
+const BUNNY_ENV = {
+  BUNNY_STORAGE_ZONE: "x5-generations",
+  BUNNY_STORAGE_KEY: "storage-password",
+  BUNNY_STORAGE_HOST: "storage.bunnycdn.com",
+  BUNNY_STORAGE_CDN_HOST: "x5-generations.b-cdn.net",
+  BUNNY_STORAGE_TOKEN_KEY: "token-key",
+};
+const VOICE_ON = {
+  ...BUNNY_ENV,
+  GENERATION_STORAGE: "bunny",
+  GENERATION_STORAGE_BUNNY_BUCKETS: "image-generation-results,voice-samples",
+};
+
+// Две «облачные» папки в памяти; bunnyDown — Bunny отвечает 500 на всё.
+function sampleStore({ env = {}, supabase = [], bunny = [], bunnyDown } = {}) {
+  const inSupabase = new Map(supabase.map((p) => [p, Uint8Array.of(1, 2)]));
+  const inBunny = new Map(bunny.map((p) => [p, Uint8Array.of(3, 4)]));
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    const method = init.method || "GET";
+    const href = String(url);
+    calls.push(`${method} ${href}`);
+    if (href.startsWith(`${BUNNY}/`)) {
+      if (bunnyDown) return new Response("", { status: 500 });
+      const key = href.slice(BUNNY.length + 1);
+      if (method === "PUT") {
+        inBunny.set(key, new Uint8Array(init.body));
+        return new Response("", { status: 201 });
+      }
+      if (method === "DELETE") {
+        const had = inBunny.delete(key);
+        return new Response("", { status: had ? 200 : 404 });
+      }
+      const bytes = inBunny.get(key);
+      return bytes ? new Response(bytes) : new Response("", { status: 404 });
+    }
+    if (href === `${OBJECTS}/voice-samples` && method === "DELETE") {
+      for (const p of JSON.parse(init.body).prefixes) inSupabase.delete(p);
+      return Response.json([]);
+    }
+    if (href.startsWith(`${OBJECTS}/authenticated/voice-samples/`)) {
+      const bytes = inSupabase.get(href.split("/voice-samples/")[1]);
+      return bytes ? new Response(bytes) : new Response("", { status: 404 });
+    }
+    if (href.startsWith(`${OBJECTS}/voice-samples/`) && method === "POST") {
+      inSupabase.set(href.split("/voice-samples/")[1], init.body);
+      return Response.json({});
+    }
+    return new Response("unexpected", { status: 500 });
+  };
+  const storage = new VoiceSampleStorage({
+    supabaseURL: SUPABASE,
+    serviceRoleKey: "service-key",
+    fetchImpl,
+    generationStorage: () => readGenerationStorage((name) => env[name]),
+  });
+  return { storage, calls, inSupabase, inBunny };
+}
+
+const bytesOf = (data) => [...data];
+
+test("samples: flag off — only Supabase, same requests as before Bunny", async () => {
+  // Секреты Bunny есть (картинки уже там), voice-samples в списке нет.
+  for (const env of [{}, { ...BUNNY_ENV, GENERATION_STORAGE: "bunny" }]) {
+    const s = sampleStore({ env });
+    await s.storage.upload(SAMPLE, Uint8Array.of(9), "audio/mpeg");
+    assert.deepEqual(bytesOf(await s.storage.download(SAMPLE)), [9]);
+    await s.storage.remove(SAMPLE);
+    assert.equal(s.inSupabase.size, 0);
+    assert.deepEqual(s.calls, [
+      `POST ${OBJECTS}/voice-samples/${SAMPLE}`,
+      `GET ${OBJECTS}/authenticated/voice-samples/${SAMPLE}`,
+      `DELETE ${OBJECTS}/voice-samples`,
+    ]);
+  }
+  // Конструктор без generationStorage — тоже только Supabase.
+  const calls = [];
+  const plain = new VoiceSampleStorage({
+    supabaseURL: SUPABASE,
+    serviceRoleKey: "k",
+    fetchImpl: async (url, init = {}) => {
+      calls.push(`${init.method || "GET"} ${url}`);
+      return Response.json({});
+    },
+  });
+  await plain.upload(SAMPLE, Uint8Array.of(1), "audio/mpeg");
+  assert.deepEqual(calls, [`POST ${OBJECTS}/voice-samples/${SAMPLE}`]);
+});
+
+test("samples: flag on — new recording goes to Bunny only, with checksum", async () => {
+  const s = sampleStore({ env: VOICE_ON });
+  const calls = [];
+  const original = s.storage.fetchImpl;
+  s.storage.fetchImpl = async (url, init = {}) => {
+    calls.push(init.headers || {});
+    return original(url, init);
+  };
+  await s.storage.upload(SAMPLE, Uint8Array.of(7, 7), "audio/mpeg");
+  assert.deepEqual(s.calls, [`PUT ${BUNNY}/${SAMPLE}`]);
+  assert.deepEqual(bytesOf(s.inBunny.get(SAMPLE)), [7, 7]);
+  assert.equal(s.inSupabase.size, 0);
+  assert.match(calls[0].Checksum, /^[0-9A-F]{64}$/);
+  assert.equal(calls[0].AccessKey, "storage-password");
+});
+
+test("samples: Bunny refuses the upload — recording is kept in Supabase", async () => {
+  const s = sampleStore({ env: VOICE_ON, bunnyDown: true });
+  await s.storage.upload(SAMPLE, Uint8Array.of(5), "audio/mpeg");
+  assert.deepEqual(s.calls, [
+    `PUT ${BUNNY}/${SAMPLE}`,
+    `POST ${OBJECTS}/voice-samples/${SAMPLE}`,
+  ]);
+  assert.equal(s.inSupabase.has(SAMPLE), true);
+});
+
+test("samples: download reads Bunny first, old recordings from Supabase", async () => {
+  const fresh = sampleStore({ env: VOICE_ON, bunny: [SAMPLE] });
+  assert.deepEqual(bytesOf(await fresh.storage.download(SAMPLE)), [3, 4]);
+  assert.deepEqual(fresh.calls, [`GET ${BUNNY}/${SAMPLE}`]);
+
+  const old = sampleStore({ env: VOICE_ON, supabase: [SAMPLE] });
+  assert.deepEqual(bytesOf(await old.storage.download(SAMPLE)), [1, 2]);
+  assert.deepEqual(old.calls, [
+    `GET ${BUNNY}/${SAMPLE}`,
+    `GET ${OBJECTS}/authenticated/voice-samples/${SAMPLE}`,
+  ]);
+
+  const down = sampleStore({ env: VOICE_ON, supabase: [SAMPLE], bunnyDown: 1 });
+  assert.deepEqual(bytesOf(await down.storage.download(SAMPLE)), [1, 2]);
+
+  const none = sampleStore({ env: VOICE_ON });
+  await assert.rejects(none.storage.download(SAMPLE), /sample_missing/);
+});
+
+test("samples: remove deletes from both places, Bunny errors do not throw", async () => {
+  const both = sampleStore({
+    env: VOICE_ON,
+    supabase: [SAMPLE],
+    bunny: [SAMPLE],
+  });
+  await both.storage.remove(SAMPLE);
+  assert.equal(both.inBunny.size, 0);
+  assert.equal(both.inSupabase.size, 0);
+
+  const down = sampleStore({ env: VOICE_ON, supabase: [SAMPLE], bunnyDown: 1 });
+  await down.storage.remove(SAMPLE);
+  assert.equal(down.inSupabase.size, 0);
+  assert.deepEqual(down.calls, [
+    `DELETE ${BUNNY}/${SAMPLE}`,
+    `DELETE ${OBJECTS}/voice-samples`,
+  ]);
 });

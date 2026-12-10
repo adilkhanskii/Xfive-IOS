@@ -23,6 +23,16 @@ export const DEFAULT_BUNNY_BUCKETS = Object.freeze([
 
 export const BUNNY_BUCKET_PREFIX = "bunny-";
 
+// Образцы голосов («Голос спит») — не результаты генераций: строк
+// generated_assets и меток bunny- у них нет, читает их только сервер.
+// В Bunny лежат как <зона>/voice-samples/<sample_path>. По умолчанию
+// выключены: только явное voice-samples в GENERATION_STORAGE_BUNNY_BUCKETS.
+export const VOICE_SAMPLE_BUCKET = "voice-samples";
+const BUNNY_OBJECT_BUCKETS = Object.freeze([
+  ...GENERATION_RESULT_BUCKETS,
+  VOICE_SAMPLE_BUCKET,
+]);
+
 const SHORT_BUCKET_NAMES = Object.freeze({
   image: "image-generation-results",
   voice: "voice-generation-results",
@@ -71,7 +81,7 @@ export function isGenerationBucket(bucketID) {
  */
 export function bunnyObjectKey(bucket, path) {
   const base = baseBucketOf(bucket);
-  if (!GENERATION_RESULT_BUCKETS.includes(base)) {
+  if (!BUNNY_OBJECT_BUCKETS.includes(base)) {
     throw new Error("generation_bucket_invalid");
   }
   const value = String(path || "");
@@ -130,7 +140,7 @@ function parseScope(raw) {
     .split(",")
     .map((item) => item.trim().toLowerCase())
     .map((item) => SHORT_BUCKET_NAMES[item] || item)
-    .filter((item) => GENERATION_RESULT_BUCKETS.includes(item));
+    .filter((item) => BUNNY_OBJECT_BUCKETS.includes(item));
   return buckets.length ? [...new Set(buckets)] : [...DEFAULT_BUNNY_BUCKETS];
 }
 

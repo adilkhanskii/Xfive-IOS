@@ -42,6 +42,31 @@ Deno.serve(createMigrateGenerationStorageHandler({
     }
     return count;
   },
+  // Образцы голосов: у них нет generated_assets, путь — user_voices.sample_path.
+  listVoiceSamples: async (
+    { after, limit }: { after: string; limit?: number },
+  ) => {
+    let query = admin
+      .from("user_voices")
+      .select("id, user_id, sample_path")
+      .not("sample_path", "is", null);
+    if (after) query = query.gt("id", after);
+    const { data, error } = await query.order("id").limit(limit ?? 100);
+    if (error) throw new Error("user_voices_list_failed");
+    return (data ?? []) as unknown as Row[];
+  },
+  countVoiceSamples: async ({ after }: { after: string }) => {
+    let query = admin
+      .from("user_voices")
+      .select("id", { count: "exact", head: true })
+      .not("sample_path", "is", null);
+    if (after) query = query.gt("id", after);
+    const { count, error } = await query;
+    if (error || typeof count !== "number") {
+      throw new Error("user_voices_count_failed");
+    }
+    return count;
+  },
   selectIn: async (
     table: string,
     columns: string,
