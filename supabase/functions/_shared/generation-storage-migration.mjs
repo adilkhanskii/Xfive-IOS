@@ -6,13 +6,14 @@
 
 import {
   downloadBunnyObject,
+  isGenerationBucket,
   promoteAssetsToBunny,
   statBunnyObject,
   uploadBunnyObject,
 } from "./generation-storage.mjs";
 
 /** @param {Uint8Array} bytes */
-async function sha256Hex(bytes) {
+export async function sha256Hex(bytes) {
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   return Array.from(new Uint8Array(digest))
     .map((byte) => byte.toString(16).padStart(2, "0"))
@@ -67,6 +68,9 @@ async function reconcileFromBunny({
     const actual = await sha256InBunny({ bunny, row, stat, fetchImpl });
     if (actual !== row.sha256) return { status: "bunny_sha256_mismatch" };
   }
+  // Образец голоса записан сразу в Bunny (флаг включён): переключать нечего,
+  // строки галереи у него нет.
+  if (!isGenerationBucket(row.bucket)) return { status: "already_in_bunny" };
   const switched = await promoteAssetsToBunny({
     supabaseURL,
     serviceRoleKey: serviceKey,
@@ -154,8 +158,9 @@ export async function migrateObject({
   if (after.sha256 && after.sha256 !== sha256) {
     throw new Error("bunny_sha256_check_failed");
   }
-  // Указатель переключаем только после проверенной копии в Bunny.
-  const switched = row.asset_id
+  // Указатель переключаем только после проверенной копии в Bunny. У образцов
+  // голоса указателя нет: читатель сам берёт Bunny, а нет там — Supabase.
+  const switched = row.asset_id && isGenerationBucket(row.bucket)
     ? await promoteAssetsToBunny({
       supabaseURL,
       serviceRoleKey: serviceKey,

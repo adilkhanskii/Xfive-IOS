@@ -10,6 +10,12 @@
 // и стоп по таймеру; повторный вызов продолжает с места: переведённые строки
 // (bucket_id = bunny-…) в выборку уже не попадают. Копию в Supabase не
 // удаляет никогда. Ключи в ответ и логи не попадают.
+//
+// Образцы голосов: { buckets: ["voice-samples"] } (только отдельным вызовом,
+// voice-samples должен быть в GENERATION_STORAGE_BUNNY_BUCKETS). Строки —
+// user_voices с sample_path, курсор after = user_voices.id. Строки из выборки
+// не уходят, поэтому идём по next до stoppedBy "end"; повтор с начала
+// безопасен — готовая копия сверяется по sha256 и не перезаливается.
 import {
   bearerToken,
   json,
@@ -20,6 +26,7 @@ import {
   DEFAULT_BUNNY_BUCKETS,
   GENERATION_RESULT_BUCKETS,
   readGenerationStorage,
+  VOICE_SAMPLE_BUCKET,
 } from "../_shared/generation-storage.mjs";
 import {
   classifyObject,
@@ -67,7 +74,9 @@ const MANIFESTS = Object.freeze({
 /**
  * deps: supabaseURL, serviceRoleKey, getEnv, fetchImpl, now, timeBudgetMs,
  * listAssets({buckets, after, limit}), countAssets({buckets, after}),
- * selectIn(table, columns, column, values), listFolder(bucket, folder).
+ * selectIn(table, columns, column, values), listFolder(bucket, folder),
+ * listVoiceSamples({after, limit}) → [{id, user_id, sample_path}],
+ * countVoiceSamples({after}).
  */
 export function createMigrateGenerationStorageHandler(deps) {
   const now = deps.now || (() => Date.now());
@@ -104,11 +113,21 @@ export function createMigrateGenerationStorageHandler(deps) {
     if (options.error) return json(options, 400);
 
     const startedAt = now();
+    const voice = options.buckets[0] === VOICE_SAMPLE_BUCKET;
     const run = {
       deps,
       options,
       bunny: storage.bunny,
       timeUp: () => now() - startedAt >= budget,
+      // Образцы голосов берём из user_voices в том же виде, что строки
+      // generated_assets: дальше общий путь (листинг, копия, сверка).
+      listRows: voice
+        ? async ({ after, limit }) =>
+          (await deps.listVoiceSamples({ after, limit })).map(voiceRow)
+        : deps.listAssets,
+      countRows: voice
+        ? ({ after }) => deps.countVoiceSamples({ after })
+        : deps.countAssets,
     };
     const report = options.dryRun
       ? await countCandidates(run)
@@ -142,11 +161,17 @@ async function readBody(request) {
 
 function parseOptions(body, storage) {
   const buckets = body.buckets ?? [...DEFAULT_BUNNY_BUCKETS];
+  const allowed = [...GENERATION_RESULT_BUCKETS, VOICE_SAMPLE_BUCKET];
   if (
     !Array.isArray(buckets) || !buckets.length ||
-    !buckets.every((bucket) => GENERATION_RESULT_BUCKETS.includes(bucket))
+    !buckets.every((bucket) => allowed.includes(bucket))
   ) {
-    return { error: "buckets_invalid", allowed: GENERATION_RESULT_BUCKETS };
+    return { error: "buckets_invalid", allowed };
+  }
+  // Образцы голосов — из другой таблицы (user_voices), поэтому отдельным
+  // вызовом: так курсор after однозначен.
+  if (buckets.includes(VOICE_SAMPLE_BUCKET) && new Set(buckets).size > 1) {
+    return { error: "voice_samples_alone" };
   }
   // Голос и видео клиенты пока принимают только ссылки Supabase: переносим
   // лишь бакеты из GENERATION_STORAGE_BUNNY_BUCKETS (по умолчанию картинки).
@@ -179,7 +204,7 @@ function bounded(value, fallback, maximum) {
 }
 
 async function countCandidates(run) {
-  const { deps, options } = run;
+  const { options } = run;
   const report = {
     dryRun: true,
     buckets: options.buckets,
@@ -198,7 +223,7 @@ async function countCandidates(run) {
         report.stoppedBy = "time";
         break;
       }
-      const page = await deps.listAssets({
+      const page = await run.listRows({
         buckets: options.buckets,
         after: report.next || "",
         limit: PAGE_SIZE,
@@ -227,7 +252,7 @@ async function countCandidates(run) {
 }
 
 async function migrateBatch(run) {
-  const { deps, options } = run;
+  const { options } = run;
   const report = {
     dryRun: false,
     buckets: options.buckets,
@@ -258,7 +283,7 @@ async function migrateBatch(run) {
         break;
       }
       const pageSize = Math.min(PAGE_SIZE, options.limit - copies);
-      const page = await deps.listAssets({
+      const page = await run.listRows({
         buckets: options.buckets,
         after: report.next || "",
         limit: pageSize,
@@ -294,7 +319,7 @@ async function migrateBatch(run) {
     if (report.stoppedBy === "end") {
       report.remaining = 0;
     } else {
-      report.remaining = await deps.countAssets({
+      report.remaining = await run.countRows({
         buckets: options.buckets,
         after: report.next || "",
       });
@@ -356,8 +381,9 @@ async function describePage(page, run) {
   const trend = new Set();
   for (const bucket of options.buckets) {
     const ids = sourceIDs(page, bucket);
-    if (!ids.length) continue;
+    // У образцов голоса манифеста нет — сверка только Supabase → Bunny.
     const source = MANIFESTS[bucket];
+    if (!ids.length || !source) continue;
     // Сверка с манифестом — лишняя: копия и так сверяется по размеру и
     // sha256 (Supabase → Bunny). На проде у service_role нет SELECT на
     // image_generation_requests (05.12) — тогда идём без неё, а не падаем.
@@ -433,6 +459,17 @@ function sha256Of(bucket, record, path) {
     return item?.path === path ? item.sha256 || null : null;
   }
   return record.result_object_path === path ? record.result_sha256 : null;
+}
+
+// user_voices → строка в виде generated_assets (id — курсор, путь — sample_path).
+function voiceRow(voice) {
+  return {
+    id: voice.id,
+    user_id: voice.user_id,
+    bucket_id: VOICE_SAMPLE_BUCKET,
+    object_path: voice.sample_path,
+    source_id: null,
+  };
 }
 
 function sourceIDs(page, bucket) {

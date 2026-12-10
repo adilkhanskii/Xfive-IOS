@@ -13,6 +13,7 @@ import {
   voiceSamplePath,
   VoiceSampleStorage,
 } from "../_shared/voice-sleep.mjs";
+import { readGenerationStorage } from "../_shared/generation-storage.mjs";
 
 const supabaseURL = requiredEnvironment("SUPABASE_URL");
 const anonKey = requiredEnvironment("SUPABASE_ANON_KEY");
@@ -22,7 +23,14 @@ const backend = new VoiceGenerationBackend({ supabaseURL, serviceRoleKey });
 const voices = elevenLabsKey
   ? new ElevenLabsVoicesClient({ apiKey: elevenLabsKey })
   : null;
-const samples = new VoiceSampleStorage({ supabaseURL, serviceRoleKey });
+// Записи голосов в Bunny — только если voice-samples в
+// GENERATION_STORAGE_BUNNY_BUCKETS (по умолчанию Supabase, как раньше).
+const samples = new VoiceSampleStorage({
+  supabaseURL,
+  serviceRoleKey,
+  generationStorage: () =>
+    readGenerationStorage((name: string) => Deno.env.get(name)),
+});
 // «Голос спит»: места у ElevenLabs освобождаем усыплением старых голосов X5.
 const sleeper = voices
   ? createVoiceSleeper({

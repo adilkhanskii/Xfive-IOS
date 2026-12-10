@@ -333,3 +333,172 @@ test("no SELECT on the request table (prod 05.12): copy goes on without the mani
   assert.deepEqual(w.assets.map((row) => row.bucket_id), [ALIAS, ALIAS]);
   assert.equal(w.bunnyFiles.size, 2);
 });
+
+// Образцы голосов: строки user_voices, файлы voice-samples/<user>/<id>.mp3.
+// sampleOnlyInBunny — номера, записанные сразу в Bunny (в Supabase их нет).
+function voiceWorld({ count = 3, sampleOnlyInBunny = [], env } = {}) {
+  const SAMPLES = "voice-samples";
+  const voices = [];
+  const supabaseFiles = new Map();
+  const bunnyFiles = new Map();
+  for (let n = 1; n <= count; n += 1) {
+    const path = `${USER}/VoiceSample${n}.mp3`;
+    const bytes = Uint8Array.from([0x49, 0x44, 0x33, n, n]);
+    voices.push({ id: uuid(n), user_id: USER, sample_path: path });
+    if (sampleOnlyInBunny.includes(n)) bunnyFiles.set(path, bytes);
+    else supabaseFiles.set(path, bytes);
+  }
+  const calls = [];
+  const after = (rows, cursor) =>
+    rows.filter((row) => !cursor || row.id > cursor);
+  const deps = {
+    supabaseURL: SUPABASE,
+    serviceRoleKey: SERVICE_KEY,
+    getEnv: (name) =>
+      (env ?? {
+        ...BUNNY_ENV,
+        GENERATION_STORAGE: "bunny",
+        GENERATION_STORAGE_BUNNY_BUCKETS:
+          "image-generation-results,voice-samples",
+      })[name],
+    now: () => 0,
+    calls: { listAssets: 0 },
+    listAssets: async () => {
+      deps.calls.listAssets += 1;
+      return [];
+    },
+    countAssets: async () => 0,
+    listVoiceSamples: async ({ after: cursor, limit }) =>
+      after(voices, cursor).slice(0, limit).map((row) => ({ ...row })),
+    countVoiceSamples: async ({ after: cursor }) =>
+      after(voices, cursor).length,
+    selectIn: async () => {
+      throw new Error("no manifest table for voice samples");
+    },
+    listFolder: async (bucket, folder) => {
+      assert.equal(bucket, SAMPLES);
+      return [...supabaseFiles]
+        .filter(([path]) => path.startsWith(`${folder}/`))
+        .map(([path, bytes]) => ({
+          name: path.slice(folder.length + 1),
+          size: bytes.byteLength,
+        }));
+    },
+    fetchImpl: async (url, init = {}) => {
+      const method = init.method || "GET";
+      const href = String(url);
+      calls.push(`${method} ${href}`);
+      const supabasePrefix = `${SUPABASE_OBJECTS}/${SAMPLES}/`;
+      if (href.startsWith(supabasePrefix)) {
+        const bytes = supabaseFiles.get(href.slice(supabasePrefix.length));
+        return bytes ? new Response(bytes) : new Response("", { status: 404 });
+      }
+      const bunnyPrefix = `${BUNNY_STORAGE}/${SAMPLES}/`;
+      if (href.startsWith(bunnyPrefix)) {
+        const key = href.slice(bunnyPrefix.length);
+        if (method === "PUT") {
+          bunnyFiles.set(key, new Uint8Array(init.body));
+          return new Response("", { status: 201 });
+        }
+        if (key.endsWith("/")) {
+          return Response.json(
+            [...bunnyFiles]
+              .filter(([path]) => path.startsWith(key))
+              .map(([path, bytes]) => ({
+                ObjectName: path.slice(key.length),
+                IsDirectory: false,
+                Length: bytes.byteLength,
+                Checksum: sha(bytes).toUpperCase(),
+              })),
+          );
+        }
+      }
+      return new Response("unexpected", { status: 500 });
+    },
+  };
+  return { deps, calls, voices, supabaseFiles, bunnyFiles };
+}
+
+test("voice samples: dry run counts user_voices samples, writes nothing", async () => {
+  const w = voiceWorld({ count: 3, sampleOnlyInBunny: [2] });
+  const result = await call(w, { buckets: ["voice-samples"] });
+  assert.equal(result.status, 200);
+  assert.equal(result.body.dryRun, true);
+  assert.equal(result.body.candidates, 2);
+  assert.equal(result.body.bytes, 10);
+  assert.equal(result.body.notInSupabase, 1);
+  assert.equal(result.body.complete, true);
+  assert.deepEqual(w.calls, []);
+  assert.equal(w.deps.calls.listAssets, 0);
+});
+
+test("voice samples: copy + size/sha256 check, Supabase copy stays, no DB writes", async () => {
+  const w = voiceWorld({ count: 3, sampleOnlyInBunny: [2] });
+  const result = await call(w, {
+    buckets: ["voice-samples"],
+    dryRun: false,
+    concurrency: 1,
+  });
+  assert.equal(result.status, 200);
+  assert.equal(result.body.migrated, 2);
+  assert.deepEqual(result.body.statuses, { copied: 2, already_in_bunny: 1 });
+  assert.equal(result.body.skipped, 1);
+  assert.deepEqual(result.body.attention, []);
+  assert.deepEqual(result.body.failed, []);
+  assert.equal(result.body.stoppedBy, "end");
+  assert.equal(result.body.remaining, 0);
+  assert.equal(w.bunnyFiles.size, 3);
+  for (const [path, bytes] of w.supabaseFiles) {
+    assert.deepEqual([...w.bunnyFiles.get(path)], [...bytes]);
+  }
+  assert.equal(w.supabaseFiles.size, 2);
+  assert.equal(
+    w.calls.some((line) => /^(DELETE|PATCH|POST)/.test(line)),
+    false,
+  );
+
+  // Повтор с начала: готовые копии сверяются, не перезаливаются.
+  w.calls.length = 0;
+  const again = await call(w, { buckets: ["voice-samples"], dryRun: false });
+  assert.deepEqual(again.body.statuses, {
+    verified_existing: 2,
+    already_in_bunny: 1,
+  });
+  assert.equal(w.calls.some((line) => line.startsWith("PUT")), false);
+});
+
+test("voice samples: limit and cursor walk user_voices by id", async () => {
+  const w = voiceWorld({ count: 3 });
+  const first = await call(w, {
+    buckets: ["voice-samples"],
+    dryRun: false,
+    limit: 2,
+  });
+  assert.equal(first.body.migrated, 2);
+  assert.equal(first.body.next, uuid(2));
+  assert.equal(first.body.remaining, 1);
+  const second = await call(w, {
+    buckets: ["voice-samples"],
+    dryRun: false,
+    after: first.body.next,
+  });
+  assert.equal(second.body.migrated, 1);
+  assert.equal(second.body.remaining, 0);
+  assert.equal(w.bunnyFiles.size, 3);
+});
+
+test("voice samples: only alone and only when in the Bunny scope", async () => {
+  const mixed = await call(voiceWorld(), {
+    buckets: ["voice-samples", "image-generation-results"],
+  });
+  assert.equal(mixed.status, 400);
+  assert.equal(mixed.body.error, "voice_samples_alone");
+
+  const off = voiceWorld({
+    env: { ...BUNNY_ENV, GENERATION_STORAGE: "bunny" },
+  });
+  const result = await call(off, { buckets: ["voice-samples"] });
+  assert.equal(result.status, 400);
+  assert.equal(result.body.error, "bucket_not_in_scope");
+  assert.deepEqual(off.calls, []);
+});

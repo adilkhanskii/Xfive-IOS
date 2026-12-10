@@ -48,7 +48,12 @@ const sleeper = elevenLabsKey.trim()
     rpc: (name: string, params: Record<string, unknown>) =>
       backend.rpc(name, params),
     voices: new ElevenLabsVoicesClient({ apiKey: elevenLabsKey }),
-    storage: new VoiceSampleStorage({ supabaseURL, serviceRoleKey }),
+    storage: new VoiceSampleStorage({
+      supabaseURL,
+      serviceRoleKey,
+      generationStorage: () =>
+        readGenerationStorage((name: string) => Deno.env.get(name)),
+    }),
     capture: (voiceID: string) =>
       captureVoiceSample({ apiKey: elevenLabsKey, voiceID }),
     log: (...parts: unknown[]) => console.log(...parts),
