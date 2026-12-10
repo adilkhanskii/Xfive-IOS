@@ -1,10 +1,15 @@
-Xfive marketing. Version 1.1.22 build 274.
-New in 1.1.22 (Hub and chats only, no payment changes): a task author can add an
-optional automatic message; when a specialist taps Respond, it is sent once to
-their chat. Links in chat messages can be tapped and open in the browser. The
-task page shows only the number of responses; who responded is shown only to
-the app owner account.
-1.1.21 (live) added: the app owner (admin only, checked by the server) can grant
+Xfive marketing. Version 1.1.23 build 276.
+New in 1.1.23 (no payment changes): a "Report" button under every AI-generated
+result (images and the image viewer, videos, voiceovers, voices by description,
+lip-sync, Live Fruits, AI influencer, galleries and startup-chat answers). A
+report is saved on our server for moderation and the developers are notified.
+Finished voiceovers and videos may now be delivered from our own CDN
+(*.b-cdn.net, signed links) as well as from Supabase Storage; nothing changes
+for the user.
+1.1.22 (live) added: a task author can add an optional automatic message sent
+once to a specialist's chat after they respond; links in chat messages open in
+the browser; the task page shows only the number of responses.
+1.1.21 added: the app owner (admin only, checked by the server) can grant
 credits to an account; every grant is logged. It also added the Meta (Facebook)
 SDK for ad attribution and app events (see App Tracking Transparency below).
 1.1.20 added: tasks in Hub for several countries, cities and up to 3

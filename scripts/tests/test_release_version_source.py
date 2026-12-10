@@ -55,7 +55,7 @@ class ReleaseVersionSourceTests(unittest.TestCase):
         # Цель App Store-ревью (fastlane, asc-*.yml) тогда оставалась 1.1.21 (272).
         # 14.11: TestFlight 1.1.22 (274) — на странице задания только число откликов.
         # 15.11: клиент «можешь выставлять в апстор» — 1.1.21 (272) в продаже → ревью 1.1.22 (274).
-        review_version = "1.1.22"
+        review_version = "1.1.23"
         # 09.10.2026: в App Store живая 1.1.10; ревью идёт как 1.1.15 сборка 251 из release/ios.
         # Сборка в TestFlight и цель ревью снова один и тот же номер.
         # 07.10.2026: тестовые TestFlight-сборки ушли вперёд (245 — фикс модуля
@@ -81,11 +81,11 @@ class ReleaseVersionSourceTests(unittest.TestCase):
         # 20.11: TestFlight 1.1.23 (275) — кнопка «Пожаловаться» под результатами ИИ;
         # цель ревью пока 1.1.22 (274), меняем при отправке в Apple.
         # 11.12: 1.1.23 (276) — голос и видео принимают ссылки Bunny CDN (этап 2б);
-        # 275 в Apple не отправлялась, цель ревью по-прежнему 1.1.22 (274).
+        # 275 в Apple не отправлялась; 11.12 Диас «выход довести» — ревью 1.1.23 (276).
         self.assertEqual(runtime_build_number, "276")
         self.assertEqual(fastlane_version, review_version)
         self.assertIn(
-            f"Version {review_version} build 274",
+            f"Version {review_version} build 276",
             review_notes,
         )
         self.assertIn(
@@ -93,7 +93,7 @@ class ReleaseVersionSourceTests(unittest.TestCase):
             submit_workflow,
         )
         self.assertIn(
-            'EXPECTED_BUILD: "274"',
+            'EXPECTED_BUILD: "276"',
             submit_workflow,
         )
         self.assertIn(
@@ -101,7 +101,7 @@ class ReleaseVersionSourceTests(unittest.TestCase):
             prepare_workflow,
         )
         self.assertIn(
-            'BUILD_NUMBER: "274"',
+            'BUILD_NUMBER: "276"',
             prepare_workflow,
         )
 
