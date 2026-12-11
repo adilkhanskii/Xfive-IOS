@@ -1,1 +1,1 @@
-Automatic message in Hub tasks: the specialist gets it in the chat after responding. Links in chats open with a tap. The task page shows the number of responses. Bug fixes and stability improvements
+A "Report" button under every AI result: images, videos, voiceovers and voices. Voiceovers and videos load more reliably. Bug fixes and stability improvements
