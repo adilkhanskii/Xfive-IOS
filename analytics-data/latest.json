@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-10T23:03:20.825454Z",
+  "generatedAt": "2026-12-11T15:20:55.870290Z",
   "sync": {
     "status": "preparing",
     "message": "Apple готовит исторические отчёты",
@@ -53,8 +53,16 @@
     {
       "platform": "iOS",
       "version": "1.1.23",
-      "build": "275",
+      "build": "276",
       "status": "IN_BETA_TESTING",
+      "processingState": "VALID",
+      "uploadedDate": "2026-12-10T15:55:41-08:00"
+    },
+    {
+      "platform": "iOS",
+      "version": "1.1.23",
+      "build": "275",
+      "status": "VALID",
       "processingState": "VALID",
       "uploadedDate": "2026-11-20T08:19:23-08:00"
     },
@@ -121,14 +129,6 @@
       "status": "VALID",
       "processingState": "VALID",
       "uploadedDate": "2026-10-30T04:36:31-07:00"
-    },
-    {
-      "platform": "iOS",
-      "version": "1.1.18",
-      "build": "266",
-      "status": "VALID",
-      "processingState": "VALID",
-      "uploadedDate": "2026-10-28T00:52:03-07:00"
     }
   ],
   "sources": {
