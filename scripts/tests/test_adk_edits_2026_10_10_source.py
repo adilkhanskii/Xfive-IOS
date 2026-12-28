@@ -52,7 +52,7 @@ class AdilkhanEdits20261010SourceTests(unittest.TestCase):
 
     def test_profile_tile_says_hub_tasks_come_an_hour_earlier(self):
         loc = read(ROOT / "X5" / "Services" / "LocalizationService.swift")
-        self.assertIn('"profile_verified_sub": "1000 ₸/мес. Задания в разделе Hub приходят на час раньше."', loc)
+        self.assertIn('"profile_verified_sub": "Задания в разделе Hub приходят на час раньше."', loc)
         self.assertEqual(loc.count('"profile_verified_sub":'), 3)
 
 
