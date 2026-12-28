@@ -281,3 +281,60 @@ test("three scenes with the same single hero is not mistaken for three heroes", 
 
   assert.equal(story.hero.character_count, 1);
 });
+
+function mangoStory(text) {
+  const scene = {
+    title: "Сцена",
+    visual_prompt: "Герой-манго идёт по ночному городу",
+    action: "Идёт вперёд",
+    camera: "Средний план",
+    caption: "Вперёд",
+  };
+  return {
+    hero: { canonical_fruit: "mango", character_count: 1 },
+    title: "История манго",
+    summary: "Манго возвращается домой.",
+    character_bible: text,
+    final_video_prompt: "Вертикальный ролик 9:16, один герой-манго.",
+    scenes: [scene, scene, scene],
+  };
+}
+
+// Настоящие фразы модели: из-за них с прода не уходила ни одна история.
+for (
+  const phrase of [
+    "Других персонажей и фруктов нет.",
+    "Других фруктов, фруктовых персонажей, изображений и декора в кадре нет.",
+    "В кадре нет других фруктов или фруктовых персонажей.",
+    "Никаких других персонажей, фруктов, толпы, силуэтов или лиц.",
+    "Один персонаж, никаких других фруктов, людей или силуэтов.",
+    "Не показывать другие фрукты, фруктовый декор или других фруктовых персонажей.",
+    "Чистая композиция, плавные переходы, без других фруктов и изображений фруктов.",
+    "Только короткий текст, без фото, аватаров и изображений других персонажей.",
+  ]
+) {
+  test(`negated extra heroes are accepted: ${phrase}`, () => {
+    assert.equal(
+      normalizeProviderStory(mangoStory(phrase), "mango").character_bible,
+      phrase,
+    );
+  });
+}
+
+for (
+  const phrase of [
+    "Герой без шляпы встречает другого героя-манго.",
+    "Других фруктов нет. Потом приходит второй герой.",
+    "Никаких машин; рядом стоит другой персонаж.",
+    "Два героя гуляют без других фруктов.",
+    "A hero without a hat meets another mango hero.",
+    "Другой персонаж смеётся, свободных мест нет.",
+  ]
+) {
+  test(`a real second hero is still rejected: ${phrase}`, () => {
+    assert.throws(
+      () => normalizeProviderStory(mangoStory(phrase), "mango"),
+      /invalid_story/,
+    );
+  });
+}

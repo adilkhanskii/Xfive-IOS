@@ -380,6 +380,7 @@ function hasMultipleCharacterLanguage(value) {
   const markerPattern =
     /(?:^|[^\p{L}\p{M}])(?:another|second|additional|extra|other|друг[\p{L}]*|втор[\p{L}]*|дополнительн[\p{L}]*|ещ[её]\s+один[\p{L}]*)(?=$|[^\p{L}\p{M}])/giu;
   for (const marker of comparable.matchAll(markerPattern)) {
+    if (isNegatedMention(comparable, marker)) continue;
     const followingWords = comparable
       .slice((marker.index || 0) + marker[0].length)
       .replace(/[^\p{L}\p{M}-]+/gu, " ")
@@ -395,6 +396,29 @@ function hasMultipleCharacterLanguage(value) {
     }
   }
   return false;
+}
+
+// Модель почти всегда дописывает «других персонажей и фруктов нет». Это запрет
+// второго героя, а не второй герой: такую историю отклонять нельзя.
+function isNegatedMention(text, marker) {
+  const start = marker.index || 0;
+  const before = text.slice(0, start + 1).split(/[.!?;]/u).at(-1);
+  const after = text.slice(start + marker[0].length).split(/[.!?;]/u)[0];
+  // Глагол между отрицанием и героем рвёт связь: «без шляпы встречает другого героя».
+  const hasVerb = (part) =>
+    /[\p{L}](?:[аеёиуюя]т|[иеёая]тся|[ую]тся|s)(?=$|[^\p{L}\p{M}])/u.test(part);
+
+  const negation = [...before.matchAll(
+    /(?:^|[^\p{L}\p{M}])(?:без|нет|никаких|не\s+(?:показыва|добавля|использ|изобража|появля)[\p{L}]*|no|without)(?=$|[^\p{L}\p{M}])/gu,
+  )].at(-1);
+  if (
+    negation &&
+    !hasVerb(before.slice(negation.index + negation[0].length))
+  ) {
+    return true;
+  }
+  const trailing = after.match(/^(.*[^\p{L}\p{M}])нет\s*$/u);
+  return trailing !== null && !hasVerb(trailing[1]);
 }
 
 function detectCanonicalFruits(value) {
