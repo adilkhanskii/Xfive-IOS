@@ -355,47 +355,48 @@ function assertSingleProviderHero(story, expectedHero) {
   }
 }
 
-function hasMultipleCharacterLanguage(value) {
-  const comparable = normalizeComparableText(value)
-    .replace(
-      /\b(?:no|without)\s+(?:other|additional|extra|any)\s+(?:fruit\s+)?(?:heroes|characters)\b/giu,
-      "",
-    )
-    .replace(
-      /(?:^|[^\p{L}\p{M}])(?:без|нет)\s+(?:друг[\p{L}]*|дополнительн[\p{L}]*)?\s*(?:фрукт[\p{L}]*[- ]?)?(?:геро[\p{L}]*|персонаж[\p{L}]*)(?=$|[^\p{L}\p{M}])/giu,
-      "",
-    );
-  const characterNoun =
-    /(?:^|[^\p{L}\p{M}])(?:fruit|fruits|hero|heroes|character|characters|фрукт[\p{L}]*|геро[\p{L}]*|персонаж[\p{L}]*)(?=$|[^\p{L}\p{M}])/iu;
+// Между «другой» и «герой» допускаем только прилагательное («другой весёлый герой»).
+// Существительное («другой рукой герой…», «несколько секунд герой…») — это не второй герой.
+const adjectiveBetween =
+  "(?:(?:[a-z-]+|[\\p{L}-]+(?:ый|ий|ого|его|ому|ему|ым|ых|их|ые|ие|ая|яя|ую|юю))[ \\t]+)?";
+const characterNoun =
+  "(?:fruits?|hero|heroes|characters?|фрукт[\\p{L}]*|геро[\\p{L}]*|персонаж[\\p{L}]*)(?![\\p{L}\\p{M}])";
+const countedCharacters = new RegExp(
+  `(?:^|[^\\p{L}\\p{M}])(?:two|three|four|several|multiple|many|два|две|три|четыре|несколько|много)[ \\t]+${adjectiveBetween}${characterNoun}`,
+  "iu",
+);
+const characterAfterMarker = new RegExp(
+  `^\\s*${adjectiveBetween}${characterNoun}`,
+  "iu",
+);
+const fruitAfterMarker = new RegExp(
+  `^\\s*${adjectiveBetween}([\\p{L}\\p{M}]+(?:[ \\t]+[\\p{L}\\p{M}]+)?)`,
+  "iu",
+);
 
-  if (
-    /(?:^|[^\p{L}\p{M}])(?:two|three|four|several|multiple|many|два|две|три|четыре|несколько|много)[ \t]+(?:[\p{L}\p{M}-]+[ \t]+){0,1}(?:fruit|fruits|hero|heroes|character|characters|фрукт[\p{L}]*|геро[\p{L}]*|персонаж[\p{L}]*)(?=$|[^\p{L}\p{M}])/iu
-      .test(comparable) ||
-    /(?:^|[^\p{L}\p{M}])(?:heroes|characters|герои|персонажи)(?=$|[^\p{L}\p{M}])/iu
-      .test(comparable)
-  ) {
-    return true;
-  }
+function hasMultipleCharacterLanguage(value) {
+  const comparable = normalizeComparableText(value);
+  if (countedCharacters.test(comparable)) return true;
 
   const markerPattern =
     /(?:^|[^\p{L}\p{M}])(?:another|second|additional|extra|other|друг[\p{L}]*|втор[\p{L}]*|дополнительн[\p{L}]*|ещ[её]\s+один[\p{L}]*)(?=$|[^\p{L}\p{M}])/giu;
   for (const marker of comparable.matchAll(markerPattern)) {
     if (isNegatedMention(comparable, marker)) continue;
-    const followingWords = comparable
-      .slice((marker.index || 0) + marker[0].length)
-      .replace(/[^\p{L}\p{M}-]+/gu, " ")
-      .trim()
-      .split(/\s+/u)
-      .slice(0, 2)
-      .join(" ");
+    const following = comparable.slice((marker.index || 0) + marker[0].length);
     if (
-      characterNoun.test(followingWords) ||
-      detectCanonicalFruits(followingWords).size > 0
+      characterAfterMarker.test(following) ||
+      startsWithFruit(following.match(fruitAfterMarker)?.[1])
     ) {
       return true;
     }
   }
   return false;
+}
+
+function startsWithFruit(words) {
+  if (!words) return false;
+  return detectCanonicalFruits(words.split(/\s+/u)[0]).size > 0 ||
+    fruitAliasToCanonical.has(words);
 }
 
 // Модель почти всегда дописывает «других персонажей и фруктов нет». Это запрет
@@ -409,7 +410,7 @@ function isNegatedMention(text, marker) {
     /[\p{L}](?:[аеёиуюя]т|[иеёая]тся|[ую]тся|s)(?=$|[^\p{L}\p{M}])/u.test(part);
 
   const negation = [...before.matchAll(
-    /(?:^|[^\p{L}\p{M}])(?:без|нет|никаких|не\s+(?:показыва|добавля|использ|изобража|появля)[\p{L}]*|no|without)(?=$|[^\p{L}\p{M}])/gu,
+    /(?:^|[^\p{L}\p{M}])(?:без|нет|никаких|не\s+(?:показыва|добавля|использ|изобража|появля|должно)[\p{L}]*|отсутству[\p{L}]*|исключ[\p{L}]*|избега[\p{L}]*|запрещ[\p{L}]*|свобод[\p{L}]*\s+от|no|without)(?=$|[^\p{L}\p{M}])/gu,
   )].at(-1);
   if (
     negation &&
@@ -417,8 +418,13 @@ function isNegatedMention(text, marker) {
   ) {
     return true;
   }
-  const trailing = after.match(/^(.*[^\p{L}\p{M}])нет\s*$/u);
-  return trailing !== null && !hasVerb(trailing[1]);
+  // Отрицание после: «других персонажей нет, мягкий свет», «другие персонажи не показаны».
+  // «Нет» относится только к родительному падежу: «другой персонаж, машин нет» — это второй герой.
+  const trailing = after.match(
+    /^(.*?[^\p{L}\p{M}])(нет|отсутству[\p{L}]*|исключен[\p{L}]*|не\s+(?:появля|показ|добавля|использ|изобра|вид|нуж|участву|присутству)[\p{L}]*)(?=$|[^\p{L}\p{M}])/u,
+  );
+  if (!trailing || hasVerb(trailing[1])) return false;
+  return trailing[2] !== "нет" || /(?:[иы]х|[ое]го)$/u.test(marker[0]);
 }
 
 function detectCanonicalFruits(value) {
