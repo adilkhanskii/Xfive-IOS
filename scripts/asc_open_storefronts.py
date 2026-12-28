@@ -97,19 +97,26 @@ def _set_pack(api, iap_id, territories, in_new):
                           **_territories(territories)}}})
 
 
+def _price_point(api, iap_id, territory, target):
+    points = api.list_all(f"/v2/inAppPurchases/{iap_id}/pricePoints?filter[territory]={territory}&limit=200")
+    exact = [p for p in points if Decimal(str(p["attributes"]["customerPrice"])) == Decimal(str(target))]
+    if not exact:
+        near = sorted((Decimal(str(p["attributes"]["customerPrice"])) for p in points),
+                      key=lambda price: abs(price - Decimal(str(target))))[:4]
+        raise RuntimeError(f"Apple has no price {target} in {territory}, nearest: {[str(n) for n in near]}")
+    return exact[0]["id"]
+
+
 def _set_pack_prices(api, iap_id, prices):
     """Replace the whole price schedule: listed territories by hand, the rest follow KZT."""
     refs, included = [], []
     for territory, target in sorted(prices.items()):
-        points = api.list_all(f"/v2/inAppPurchases/{iap_id}/pricePoints?filter[territory]={territory}&limit=200")
-        exact = [p for p in points if Decimal(str(p["attributes"]["customerPrice"])) == Decimal(str(target))]
-        if not exact:
-            raise RuntimeError(f"Apple has no price {target} in {territory}")
+        point_id = _price_point(api, iap_id, territory, target)
         ref = {"type": "inAppPurchasePrices", "id": f"${{price-{territory}}}"}
         refs.append(ref)
         included.append({**ref, "attributes": {"startDate": None}, "relationships": {
             "inAppPurchaseV2": {"data": {"type": "inAppPurchases", "id": iap_id}},
-            "inAppPurchasePricePoint": {"data": {"type": "inAppPurchasePricePoints", "id": exact[0]["id"]}}}})
+            "inAppPurchasePricePoint": {"data": {"type": "inAppPurchasePricePoints", "id": point_id}}}})
     api.request("POST", "/v1/inAppPurchasePriceSchedules", expected=(200, 201), payload={"data": {
         "type": "inAppPurchasePriceSchedules",
         "relationships": {"inAppPurchase": {"data": {"type": "inAppPurchases", "id": iap_id}},
@@ -231,6 +238,13 @@ def main():
     report = audit(ReadOnlyAppStoreConnect())
     if args.action == "plan":
         print(json.dumps(plan(report, territories, manual), indent=2))
+        # План обещает только те цены, которые у Apple действительно есть.
+        reader = ReadOnlyAppStoreConnect()
+        ids = _resources(reader)
+        for product_id, prices in manual.items():
+            for territory, price in sorted(prices.items()):
+                _price_point(reader, ids[product_id], territory, price)
+                print(f"{product_id}: Apple has {price} in {territory}")
         return
     if args.action == "apply":
         # Снимок обязан совпадать с тем, что в магазине сейчас, иначе откат вернёт не то.

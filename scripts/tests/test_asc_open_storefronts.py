@@ -95,7 +95,7 @@ class OpenStorefrontsTests(unittest.TestCase):
             path.write_text(json.dumps(snapshot or FakeStore().report()))
             with patch.object(store, "audit", lambda _api: fake.report()), \
                     patch.object(store, "AppStoreConnect", lambda: fake), \
-                    patch.object(store, "ReadOnlyAppStoreConnect", lambda: None), \
+                    patch.object(store, "ReadOnlyAppStoreConnect", lambda: fake), \
                     patch("sys.argv", ["x", "--territories", ",".join(WANTED), "--snapshot", str(path), *argv]), \
                     patch("builtins.print"):
                 store.main()
@@ -106,6 +106,13 @@ class OpenStorefrontsTests(unittest.TestCase):
         self.assertEqual(fake.writes, [])
         self.assertEqual(store.plan(fake.report(), WANTED)[store.BADGE],
                          [["RUS", "199", "RUB"], ["UZB", "1.99", "USD"]])
+
+    def test_plan_checks_that_apple_has_the_manual_price(self):
+        fake = FakeStore()
+        self.run_main(fake, "--prices", "2000:UZB=3.99,RUS=399")
+        with self.assertRaisesRegex(RuntimeError, "no price 4.01 in UZB, nearest: .'3.99'"):
+            self.run_main(fake, "--prices", "2000:UZB=4.01")
+        self.assertEqual(fake.writes, [])
 
     def test_changes_need_the_exact_confirmation(self):
         fake = FakeStore()
