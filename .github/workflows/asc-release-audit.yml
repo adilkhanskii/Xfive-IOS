@@ -18,8 +18,23 @@ on:
           - set_after_approval
           - audit_payments
           - audit_storefronts
+          - storefronts_plan
+          - storefronts_apply
+          - storefronts_rollback
       transaction_ids:
         description: "Up to 10 disputed Apple transaction IDs; read-only lookup"
+        required: false
+        default: ""
+      storefront_territories:
+        description: "Storefronts to open"
+        required: false
+        default: "UZB,KGZ,TJK,RUS"
+      storefront_prices:
+        description: "Prices set by hand, e.g. 2000:UZB=3.99,RUS=399"
+        required: false
+        default: ""
+      confirmation:
+        description: "OPEN_STOREFRONTS to apply, RESTORE_STOREFRONTS to roll back"
         required: false
         default: ""
   push:
@@ -79,8 +94,21 @@ jobs:
       - name: Read purchase territories and prices
         if: ${{ inputs.action == 'audit_storefronts' }}
         run: python -m scripts.asc_audit_storefronts
+      - name: Test storefront changes
+        if: ${{ startsWith(inputs.action, 'storefronts_') }}
+        run: python -m unittest scripts.tests.test_asc_open_storefronts
+      - name: Plan, open or restore purchase storefronts
+        if: ${{ startsWith(inputs.action, 'storefronts_') }}
+        env:
+          ACTION: ${{ inputs.action }}
+          TERRITORIES: ${{ inputs.storefront_territories }}
+          PRICES: ${{ inputs.storefront_prices }}
+          CONFIRMATION: ${{ inputs.confirmation }}
+        run: >-
+          python -m scripts.asc_open_storefronts --action "${ACTION#storefronts_}"
+          --territories "$TERRITORIES" --prices "$PRICES" --confirmation "$CONFIRMATION"
       - name: Audit App Store Connect release state
-        if: ${{ inputs.action != 'audit_storefronts' }}
+        if: ${{ !contains(inputs.action, 'storefronts') }}
         run: |
           python <<'PY'
           import base64

@@ -124,7 +124,10 @@ class StorefrontAuditTests(unittest.TestCase):
         self.assertIn("if: ${{ inputs.action == 'audit_storefronts' }}", block)
         self.assertIn("python -m scripts.asc_audit_storefronts", block)
         release = WORKFLOW.split("- name: Audit App Store Connect release state")[1][:120]
-        self.assertIn("if: ${{ inputs.action != 'audit_storefronts' }}", release)
+        self.assertIn("if: ${{ !contains(inputs.action, 'storefronts') }}", release)
+        change = WORKFLOW.split("- name: Plan, open or restore purchase storefronts")[1].split("- name:")[0]
+        self.assertIn("if: ${{ startsWith(inputs.action, 'storefronts_') }}", change)
+        self.assertNotIn("${{", change.split("run:")[1])
 
 
 if __name__ == "__main__":
