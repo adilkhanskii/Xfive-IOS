@@ -58,6 +58,9 @@ RESPONSES = {
             {"id": "kept", "attributes": {"preserved": True},
              "relationships": rel(subscriptionPricePoint="s2", territory="KAZ")}],
         "included": TERRITORIES + [point(SUB, "s1", "1000"), point(SUB, "s2", "500")]},
+    "/v1/subscriptions/sub/planAvailabilities": {"data": [{"id": "plan", "attributes": {
+        "planType": "MONTHLY", "availableInNewTerritories": False}}]},
+    "/v1/subscriptionPlanAvailabilities/plan/availableTerritories": {"data": [{"id": "KAZ"}]},
     "/v1/subscriptionPricePoints/s1/equalizations": {
         "data": [{"id": "e", "attributes": {"customerPrice": "1.99"},
                   "relationships": rel(territory="UZB")}],
@@ -66,12 +69,16 @@ RESPONSES = {
 
 
 class FakeApple:
+    broken = None
+
     def list_all(self, path):
         return self.request("GET", path)["data"]
 
     def request(self, method, path):
         assert method == "GET", method
         clean = path.split("?")[0]
+        if clean == self.broken:
+            raise RuntimeError("GET -> HTTP 403: denied")
         if clean == "/v1/subscriptions/sub/subscriptionAvailability":
             raise RuntimeError("GET -> HTTP 404: none")
         return RESPONSES[clean]
@@ -99,6 +106,17 @@ class StorefrontAuditTests(unittest.TestCase):
         self.assertEqual(badge["territories"], [])
         self.assertEqual(badge["prices"], {"KAZ": ["1000", "KZT", "manual"]})
         self.assertEqual(badge["equalized_from_kaz"], {"UZB": ["1.99", "USD"]})
+
+    def test_subscription_plans_and_a_failed_product_stay_visible(self):
+        self.assertEqual(self.report["products"]["badge"]["plans"], {
+            "MONTHLY": {"new_territories": False, "territories": ["KAZ"]}})
+        self.assertEqual(self.report["errors"], [])
+        api = FakeApple()
+        api.broken = "/v1/subscriptions/sub/prices"
+        report = audit(api, date(2026, 12, 28))
+        self.assertEqual(report["products"]["pack"]["prices"]["KAZ"][0], "1000")
+        self.assertEqual(report["products"]["badge"], {"type": "AUTO_RENEWABLE", "state": "APPROVED"})
+        self.assertEqual(report["errors"], ["badge: GET -> HTTP 403: denied"])
 
     def test_workflow_option_runs_only_the_reader(self):
         self.assertIn("- audit_storefronts", WORKFLOW)

@@ -92,6 +92,19 @@ def audit_purchase(api, purchase, on_date):
     return {**result, "prices": prices, "upcoming": upcoming}
 
 
+def _plans(api, sub_id):
+    """Territories per billing plan: Apple moved subscription availability here."""
+    plans = {}
+    for plan in api.list_all(f"/v1/subscriptions/{sub_id}/planAvailabilities?limit=50"):
+        rows, _ = _pages(
+            api, f"/v1/subscriptionPlanAvailabilities/{plan['id']}/availableTerritories?limit=200")
+        attributes = plan.get("attributes", {})
+        plans[str(attributes.get("planType"))] = {
+            "new_territories": attributes.get("availableInNewTerritories"),
+            "territories": sorted(row["id"] for row in rows)}
+    return plans
+
+
 def audit_subscription(api, subscription, on_date):
     sub_id = subscription["id"]
     result = _availability(
@@ -117,7 +130,7 @@ def audit_subscription(api, subscription, on_date):
             territory_id = _ref(point, "territory")
             currency = extra.get(("territories", territory_id), {}).get("attributes", {}).get("currency")
             equalized[territory_id] = [str(point["attributes"].get("customerPrice")), currency]
-    return {**result, "prices": prices, "upcoming": upcoming,
+    return {**result, "plans": _plans(api, sub_id), "prices": prices, "upcoming": upcoming,
             "equalized_from_kaz": dict(sorted(equalized.items()))}
 
 
@@ -136,22 +149,32 @@ def audit(api, on_date=None):
             "closed": sorted(t.territory_id for t in territories if not t.available),
         },
         "products": {},
+        "errors": [],
     }
-    for purchase in api.list_all(f"/v1/apps/{app_id}/inAppPurchasesV2?limit=200"):
-        attributes = purchase["attributes"]
+
+    def add(resource, kind, reader):
+        # Сбой на одном товаре не прячет остальные: его видно в errors, и запуск красный.
+        attributes = resource["attributes"]
+        try:
+            details = reader(api, resource, on_date)
+        except RuntimeError as error:
+            details = {}
+            report["errors"].append(f"{attributes['productId']}: {error}")
         report["products"][attributes["productId"]] = {
-            "type": attributes.get("inAppPurchaseType"), "state": attributes.get("state"),
-            **audit_purchase(api, purchase, on_date)}
+            "type": kind, "state": attributes.get("state"), **details}
+
+    for purchase in api.list_all(f"/v1/apps/{app_id}/inAppPurchasesV2?limit=200"):
+        add(purchase, purchase["attributes"].get("inAppPurchaseType"), audit_purchase)
     for group in api.list_all(f"/v1/apps/{app_id}/subscriptionGroups?limit=200"):
         for subscription in api.list_all(f"/v1/subscriptionGroups/{group['id']}/subscriptions?limit=200"):
-            attributes = subscription["attributes"]
-            report["products"][attributes["productId"]] = {
-                "type": "AUTO_RENEWABLE", "state": attributes.get("state"),
-                **audit_subscription(api, subscription, on_date)}
+            add(subscription, "AUTO_RENEWABLE", audit_subscription)
     return report
 
 
 if __name__ == "__main__":
+    result = audit(ReadOnlyAppStoreConnect())
     print(BEGIN)
-    print(json.dumps(audit(ReadOnlyAppStoreConnect()), separators=(",", ":")))
+    print(json.dumps(result, separators=(",", ":")))
     print(END)
+    if result["errors"]:
+        raise SystemExit(f"Not everything could be read: {len(result['errors'])} error(s)")
