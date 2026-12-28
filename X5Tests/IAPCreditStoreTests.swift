@@ -80,6 +80,13 @@ final class IAPCreditStoreTests: XCTestCase {
         XCTAssertFalse(IAPProductAvailability.hasAnyCreditPack(loadedProductIDs: [String]()))
     }
 
+    func testMissingProductsNameTheCountryOnlyOutsideKazakhstan() {
+        let key = IAPProductAvailability.unavailableMessageKey
+        XCTAssertEqual(key("UZB"), "iap_country_unavailable")
+        XCTAssertEqual(key("KAZ"), "iap_products_unavailable")
+        XCTAssertEqual(key(nil), "iap_products_unavailable")
+    }
+
     func testUnfinishedReplayIncludesConsumablesAndOnlyRevokedVerification() {
         for pack in IAPProductCatalog.visibleCreditPacks {
             XCTAssertTrue(

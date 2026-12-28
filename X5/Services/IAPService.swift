@@ -247,6 +247,15 @@ enum IAPProductAvailability {
         missingCreditPackIDs(loadedProductIDs: loadedProductIDs).count
             < IAPProductCatalog.visibleCreditPacks.count
     }
+
+    /// StoreKit отвечает без ошибки, но без товаров, когда их не продают в стране
+    /// Apple ID. Про связь пишем только там, где товары точно есть, — в Казахстане.
+    static func unavailableMessageKey(storefrontCountryCode: String?) -> String {
+        guard let storefrontCountryCode, storefrontCountryCode != "KAZ" else {
+            return "iap_products_unavailable"
+        }
+        return "iap_country_unavailable"
+    }
 }
 
 enum IAPSettingsPurchaseVisibilityPolicy {
@@ -358,12 +367,19 @@ final class IAPService: ObservableObject {
             if !IAPProductAvailability.hasAnyCreditPack(
                 loadedProductIDs: products.keys
             ) {
-                lastError = LocalizationService.shared.t("iap_products_unavailable")
+                lastError = await unavailableMessage()
             }
             await syncCurrentEntitlements(source: "load")
         } catch {
             lastError = error.localizedDescription
         }
+    }
+
+    private func unavailableMessage() async -> String {
+        let country = await Storefront.current?.countryCode
+        return LocalizationService.shared.t(
+            IAPProductAvailability.unavailableMessageKey(storefrontCountryCode: country)
+        )
     }
 
     func product(id: String) -> Product? {
@@ -384,7 +400,7 @@ final class IAPService: ObservableObject {
     func purchase(productID: String) async -> Bool {
         lastError = nil
         guard let product = products[productID] else {
-            lastError = LocalizationService.shared.t("iap_products_unavailable")
+            lastError = await unavailableMessage()
             return false
         }
         guard let appUserToken = currentUserToken() else {

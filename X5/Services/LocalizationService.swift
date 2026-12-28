@@ -161,6 +161,7 @@ extension LocalizationService {
             "iap_delivery_pending": "Покупка пока не начислена. Мы повторим доставку, когда сервер будет доступен.",
             "iap_sandbox_test_not_billable": "TestFlight использует тестовую оплату Apple: реальные деньги не списываются и настоящие кредиты не начисляются.",
             "iap_products_unavailable": "Товары App Store не загрузились. Проверь подключение и попробуй снова.",
+            "iap_country_unavailable": "В вашей стране покупка пока недоступна",
             "iap_account_mismatch": "Эта покупка принадлежит другому аккаунту Xfive marketing. Войди в него, чтобы завершить начисление.",
 
             // Tabs
@@ -799,6 +800,7 @@ extension LocalizationService {
             "iap_delivery_pending": "The purchase has not been delivered yet. We will retry when the server is available.",
             "iap_sandbox_test_not_billable": "TestFlight uses Apple test payments: no real money is charged and no spendable credits are added.",
             "iap_products_unavailable": "App Store products could not be loaded. Check your connection and try again.",
+            "iap_country_unavailable": "This purchase is not available in your country yet",
             "iap_account_mismatch": "This purchase belongs to another Xfive marketing account. Sign in to that account to finish delivery.",
 
             "tab_home": "Home",
@@ -1429,6 +1431,7 @@ extension LocalizationService {
             "iap_delivery_pending": "Сатып алу әлі есептелмеді. Сервер қолжетімді болғанда қайта жеткіземіз.",
             "iap_sandbox_test_not_billable": "TestFlight Apple тест төлемін қолданады: нақты ақша алынбайды және нақты кредиттер есептелмейді.",
             "iap_products_unavailable": "App Store тауарлары жүктелмеді. Байланысты тексеріп, қайта көріңіз.",
+            "iap_country_unavailable": "Сіздің еліңізде бұл сатып алу әзірге қолжетімсіз",
             "iap_account_mismatch": "Бұл сатып алу басқа Xfive marketing аккаунтына тиесілі. Есептеуді аяқтау үшін сол аккаунтқа кіріңіз.",
 
             "tab_home": "Басты",
