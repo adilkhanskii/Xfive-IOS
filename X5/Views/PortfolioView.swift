@@ -406,6 +406,27 @@ private final class PortfolioVideoFrameCache {
     }
 }
 
+/// Фото портфолио перед отправкой на сервер.
+enum PortfolioPhoto {
+    static let maxPixelSize: CGFloat = 1600
+
+    /// Re-encode picked image as JPEG ≤1.5MB to keep uploads fast.
+    static func jpeg(from data: Data) -> Data {
+        guard let image = UIImage(data: data) else { return data }
+        let s = image.size
+        let scale = min(maxPixelSize / max(s.width, s.height), 1)
+        let target = CGSize(width: s.width * scale, height: s.height * scale)
+        // Без scale = 1 размер считается в точках экрана: на iPhone ×3 выходило
+        // 4800 px вместо 1600, а маленькие фото увеличивались втрое.
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1
+        let resized = UIGraphicsImageRenderer(size: target, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: target))
+        }
+        return resized.jpegData(compressionQuality: 0.82) ?? data
+    }
+}
+
 /// Склейка превью видео: обложка 3:4 сверху + сетка кадров снизу.
 /// Зачем одна картинка: автопроверка (moderate-portfolio) смотрит thumbnail_url —
 /// так она видит и обложку, и кадры видео; новая колонка и миграция не нужны.
@@ -1508,18 +1529,6 @@ struct AddPortfolioItemView: View {
         return (videoThumbnailData, false)
     }
 
-    /// Re-encode picked image as JPEG ≤1.5MB to keep uploads fast.
-    private func compress(_ data: Data) -> Data {
-        guard let image = UIImage(data: data) else { return data }
-        let maxSide: CGFloat = 1600
-        let s = image.size
-        let scale = min(maxSide / max(s.width, s.height), 1)
-        let target = CGSize(width: s.width * scale, height: s.height * scale)
-        let renderer = UIGraphicsImageRenderer(size: target)
-        let resized = renderer.image { _ in image.draw(in: CGRect(origin: .zero, size: target)) }
-        return resized.jpegData(compressionQuality: 0.82) ?? data
-    }
-
     private func loadMedia(_ provider: NSItemProvider, generation: Int) async {
         guard let picked = try? await PickedPhotoLoader.loadMedia(from: provider) else {
             guard generation == mediaPreparationGeneration else { return }
@@ -1542,7 +1551,7 @@ struct AddPortfolioItemView: View {
             videoCoverFrame = thumbnail?.coverFrameJPEG.flatMap { UIImage(data: $0) }
             mediaData = data
         } else {
-            let compressed = compress(data)
+            let compressed = PortfolioPhoto.jpeg(from: data)
             guard generation == mediaPreparationGeneration else { return }
             mediaType = "image"
             mime = "image/jpeg"
