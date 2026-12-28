@@ -17,6 +17,7 @@ on:
           - exclude_china
           - set_after_approval
           - audit_payments
+          - audit_storefronts
       transaction_ids:
         description: "Up to 10 disputed Apple transaction IDs; read-only lookup"
         required: false
@@ -75,7 +76,11 @@ jobs:
       - name: Set automatic release after approval
         if: ${{ inputs.action == 'set_after_approval' }}
         run: python scripts/asc_set_after_approval.py
+      - name: Read purchase territories and prices
+        if: ${{ inputs.action == 'audit_storefronts' }}
+        run: python -m scripts.asc_audit_storefronts
       - name: Audit App Store Connect release state
+        if: ${{ inputs.action != 'audit_storefronts' }}
         run: |
           python <<'PY'
           import base64
