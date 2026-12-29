@@ -2,8 +2,8 @@
 
 Аккаунт удаляется сразу (`delete_own_account()`), запись о нём ложится в
 `account_deletion_jobs`. Ночью, 02:00–02:55 Астана, `pg_cron` зовёт эту функцию.
-Она стирает файлы человека в Supabase Storage, его папки в Bunny Storage и ролики
-портфолио в Bunny Stream. Сбой хранилища оставляет запись в очереди.
+Она стирает файлы человека в Supabase Storage, его папки в Bunny Storage и
+ролики портфолио в Bunny Stream. Сбой хранилища оставляет запись в очереди.
 
 Секреты функции: `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`,
 `ACCOUNT_DELETION_CLEANUP_SECRET` (от 32 знаков), ключи Bunny — те же, что у
