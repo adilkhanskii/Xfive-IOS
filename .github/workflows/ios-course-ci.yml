@@ -36,6 +36,9 @@ on:
       - "supabase/scripts/**"
       - "supabase/functions/voice-generation-webhook/**"
       - "supabase/functions/account-deletion-cleanup/**"
+      - "supabase/migrations/*account_deletion_files*.sql"
+      - "supabase/rollback/*account_deletion_files*.sql"
+      - "supabase/tests/account_deletion_files_contract_test.mjs"
       - "supabase/config.toml"
       - "supabase/functions/create-course-video-upload/**"
       - "supabase/functions/course-video-playback/**"
@@ -342,6 +345,7 @@ jobs:
             supabase/functions/generate-lipsync/*.test.mjs \
             supabase/functions/voice-generation-webhook/*.test.mjs \
             supabase/functions/account-deletion-cleanup/*.test.mjs \
+            supabase/tests/account_deletion_files_contract_test.mjs \
             supabase/functions/startup-chat/*.test.mjs \
             supabase/functions/fruit-story/tests/*.test.mjs \
             supabase/tests/video_generation_backend_contract_test.mjs \

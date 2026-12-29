@@ -183,13 +183,13 @@ test("account deletion is queued, service-only, scheduled, and storage-safe", ()
   assert.match(sql, /x5-account-deletion-cleanup/i);
   assert.match(sql, /\* \* \* \* \*/);
   assert.match(sql, /net\.http_post\(/i);
-  assert.match(worker, /\/storage\/v1\/object\/voice-generation-results/);
+  // Воркер с 29.12.2026 стирает все хранилища: account_deletion_files_contract_test.
+  assert.match(worker, /\/storage\/v1\/object\/\$\{bucket\}/);
   assert.match(sql, /list_refunded_voice_orphan_paths/i);
   assert.match(
     sql,
     /split_part\(object\.name,\s*'\/',\s*4\)::integer\s*<\s*ledger\.attempt/i,
   );
-  assert.match(worker, /list_refunded_voice_orphan_paths/i);
   assert.doesNotMatch(worker, /delete\s+from\s+storage\.objects/i);
   assert.match(
     config,
