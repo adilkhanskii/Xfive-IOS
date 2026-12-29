@@ -5,17 +5,31 @@ import {
 } from "../_shared/generation-storage.mjs";
 
 const UUID_PATTERN =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // Все пути в Bunny начинаются с <user_id>/: картинки, голос, видео, образцы.
 const BUNNY_USER_BUCKETS = Object.freeze([
   ...GENERATION_RESULT_BUCKETS,
   VOICE_SAMPLE_BUCKET,
 ]);
-const PATH_LIMIT = 100;
-const MAXIMUM_PAGES_PER_INVOCATION = 2;
-const VOICE_OBJECT_PATTERN =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\/explicit\/[0-9a-f]{64}\/[1-9][0-9]*\/audio\.mp3$/i;
+// Личные папки: uuid в начале пути обязан совпасть с удалённым человеком.
+const PERSONAL_PATH =
+  /^(?:avatars\/|portfolio\/)?([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\//;
+const SHARED_BUCKETS = Object.freeze([
+  "chat-media",
+  "course-covers",
+  "course-media",
+  "videos",
+]);
+const PAGE_LIMIT = 20;
+const MAXIMUM_PAGES = 50;
+// Сколько людей и секунд на один ночной вызов; остальные — следующим, через 5 минут.
+const MAXIMUM_JOBS = 25;
+const TIME_BUDGET_MS = 60_000;
 
+/**
+ * Ночная уборка файлов удалённых аккаунтов. Аккаунта в базе уже нет: функция
+ * стирает его файлы и отмечает проход. Сбой — запись остаётся в очереди.
+ */
 export function createAccountDeletionCleanupHandler(deps) {
   return async function handleCleanup(req) {
     if (req.method !== "POST") {
@@ -33,173 +47,122 @@ export function createAccountDeletionCleanupHandler(deps) {
       return json({ ok: true, healthy: true });
     }
 
-    const leaseToken = createLeaseToken();
-    let job = null;
-    try {
-      job = await deps.claimJob({ p_lease_token: leaseToken });
-      if (job?.status === "empty") {
-        const deletedCount = await deleteRefundedVoiceOrphans({ deps });
-        return json({
-          ok: true,
-          processed: deletedCount > 0,
-          phase: "refunded_voice_cleanup",
-          deleted_count: deletedCount,
-        });
+    const now = deps.now ?? Date.now;
+    const deadline = now() + TIME_BUDGET_MS;
+    const summary = { processed: 0, deleted: 0, kept: 0, failed: 0 };
+    for (let turn = 0; turn < MAXIMUM_JOBS && now() < deadline; turn += 1) {
+      const leaseToken = createLeaseToken();
+      let job;
+      try {
+        job = await deps.claimJob({ p_lease_token: leaseToken });
+      } catch {
+        return json({ error: "cleanup_temporarily_unavailable" }, 503);
       }
-      const userID = String(job?.user_id || "");
-      const phase = String(job?.phase || "");
-      if (
-        job?.status !== "claimed" ||
-        !UUID_PATTERN.test(userID) ||
-        !["pre_cleanup", "post_cleanup"].includes(phase)
-      ) {
-        throw new Error("account_deletion_job_invalid");
+      if (job?.status === "empty") break;
+      const userID = String(job?.user_id || "").toLowerCase();
+      if (job?.status !== "claimed" || !UUID_PATTERN.test(userID)) {
+        return json({ error: "cleanup_temporarily_unavailable" }, 503);
       }
-
-      const cleanup = await deleteVoiceObjectBatch({
-        userID,
-        deps,
-        maximumPages: MAXIMUM_PAGES_PER_INVOCATION,
-      });
-      const deletedCount = cleanup.deletedCount;
-      // Файлы в Bunny (голос, видео, картинки, образцы голоса) — папки
-      // <бакет>/<user_id>/ целиком; в каждом проходе, раз генерация могла
-      // закончиться позже. Сбой — повтор через release, как у Supabase.
-      if (cleanup.complete) await deps.deleteBunnyUserFiles?.(userID);
-      if (!cleanup.complete) {
-        const released = await deps.releaseJob({
+      summary.processed += 1;
+      try {
+        const result = await deleteAccountFiles({ userID, deps });
+        summary.deleted += result.deleted;
+        summary.kept += result.kept;
+        const recorded = await deps.recordCleanupPass({
           p_user_id: userID,
           p_lease_token: leaseToken,
-          p_error_code: "cleanup_continuing",
+          p_deleted_count: result.deleted,
         });
-        if (released?.status !== "released") {
-          throw new Error("account_deletion_continue_failed");
+        if (!["scheduled", "completed"].includes(recorded?.status)) {
+          throw new Error("account_deletion_pass_record_failed");
         }
-        return json({
-          ok: true,
-          processed: true,
-          phase,
-          deleted_count: deletedCount,
-          status: "continuing",
-        }, 202);
-      }
-      if (phase === "pre_cleanup") {
-        const finalized = await deps.finalizeAccount({
-          p_user_id: userID,
-          p_lease_token: leaseToken,
-        });
-        if (finalized?.status !== "post_cleanup_scheduled") {
-          throw new Error("account_deletion_finalize_failed");
-        }
-        return json({
-          ok: true,
-          processed: true,
-          phase,
-          deleted_count: deletedCount,
-        });
-      }
-
-      const recorded = await deps.recordCleanupPass({
-        p_user_id: userID,
-        p_lease_token: leaseToken,
-        p_deleted_count: deletedCount,
-      });
-      if (!["scheduled", "completed"].includes(recorded?.status)) {
-        throw new Error("account_deletion_pass_record_failed");
-      }
-      return json({
-        ok: true,
-        processed: true,
-        phase,
-        deleted_count: deletedCount,
-        status: recorded.status,
-      });
-    } catch (error) {
-      const userID = String(job?.user_id || "");
-      if (UUID_PATTERN.test(userID)) {
+      } catch (error) {
+        // Один сбойный человек не мешает остальным: его запись вернётся сама.
+        summary.failed += 1;
+        const code = safeErrorCode(error);
+        deps.logger?.error?.(
+          JSON.stringify({ event: "account_files_cleanup_failed", code }),
+        );
         await deps.releaseJob({
           p_user_id: userID,
           p_lease_token: leaseToken,
-          p_error_code: safeErrorCode(error),
+          p_error_code: code,
         }).catch(() => null);
       }
-      return json({ error: "cleanup_temporarily_unavailable" }, 503);
     }
+    return json({ ok: summary.failed === 0, ...summary });
   };
 }
 
-export async function deleteRefundedVoiceOrphans({ deps }) {
-  const listed = await deps.listRefundedVoicePaths({ p_limit: PATH_LIMIT });
-  if (listed?.status !== "ok" || !Array.isArray(listed.paths)) {
-    throw new Error("refunded_voice_list_failed");
-  }
-  const paths = listed.paths.map(String);
-  if (
-    paths.length > PATH_LIMIT ||
-    paths.some((path) => path.length > 1024 || !VOICE_OBJECT_PATTERN.test(path))
-  ) {
-    throw new Error("refunded_voice_path_invalid");
-  }
-  if (new Set(paths).size !== paths.length) {
-    throw new Error("refunded_voice_path_duplicate");
-  }
-  if (paths.length > 0) await deps.deletePaths(paths);
-  return paths.length;
-}
-
-export async function deleteVoiceObjectBatch({
-  userID,
-  deps,
-  maximumPages = MAXIMUM_PAGES_PER_INVOCATION,
-}) {
+/**
+ * Стирает файлы одного удалённого человека. Список даёт база: она проверяет, что
+ * аккаунта нет и что на файл никто не ссылается. Bunny — только после этой проверки.
+ */
+export async function deleteAccountFiles({ userID, deps }) {
   if (!UUID_PATTERN.test(String(userID || ""))) {
     throw new Error("account_deletion_user_invalid");
   }
-  if (
-    !Number.isInteger(maximumPages) ||
-    maximumPages < 1 ||
-    maximumPages > 100
-  ) {
-    throw new Error("account_deletion_page_limit_invalid");
-  }
-  const prefix = `${userID.toLowerCase()}/`;
-  let afterName = null;
-  let deletedCount = 0;
-  for (let page = 0; page < maximumPages; page += 1) {
-    const listed = await deps.listPaths({
+  let after = null;
+  let deleted = 0;
+  let kept = 0;
+  for (let page = 0; page < MAXIMUM_PAGES; page += 1) {
+    const listed = await deps.listFiles({
       p_user_id: userID,
-      p_after_name: afterName,
-      p_limit: PATH_LIMIT,
+      p_after: after,
+      p_limit: PAGE_LIMIT,
     });
-    if (listed?.status !== "ok" || !Array.isArray(listed.paths)) {
-      throw new Error("account_deletion_list_failed");
+    if (
+      listed?.status !== "ok" ||
+      !Array.isArray(listed.files) ||
+      !Array.isArray(listed.stream_video_ids)
+    ) {
+      // account_exists, not_queued, invalid_request — ничего не трогаем.
+      throw new Error(
+        `account_deletion_list_${listed?.status || "unavailable"}`,
+      );
     }
-    const paths = listed.paths.map(String);
-    if (paths.length > PATH_LIMIT) {
-      throw new Error("account_deletion_list_oversized");
+    for (const [bucket, names] of groupByBucket(listed.files, userID)) {
+      await deps.deletePaths(bucket, names);
+      deleted += names.length;
     }
-    let previous = afterName || "";
-    for (const path of paths) {
-      if (
-        !path.startsWith(prefix) ||
-        path.length > 1024 ||
-        path <= previous
-      ) {
-        throw new Error("account_deletion_path_invalid");
+    if (page === 0) {
+      for (const id of listed.stream_video_ids) {
+        if (!UUID_PATTERN.test(String(id))) {
+          throw new Error("account_deletion_video_invalid");
+        }
+        await deps.deleteStreamVideo(String(id));
       }
-      previous = path;
+      await deps.deleteBunnyUserFiles(userID);
     }
-    if (paths.length === 0) {
-      return { deletedCount, complete: true };
+    kept += Number(listed.kept) || 0;
+    if (!listed.next) return { deleted, kept };
+    if (after !== null && String(listed.next) === after) {
+      throw new Error("account_deletion_cursor_stuck");
     }
-    await deps.deletePaths(paths);
-    deletedCount += paths.length;
-    afterName = paths[paths.length - 1];
-    if (paths.length < PATH_LIMIT) {
-      return { deletedCount, complete: true };
-    }
+    after = String(listed.next);
   }
-  return { deletedCount, complete: false };
+  throw new Error("account_deletion_too_many_files");
+}
+
+function groupByBucket(files, userID) {
+  const groups = new Map();
+  for (const file of files) {
+    const bucket = String(file?.bucket || "");
+    const name = String(file?.name || "");
+    if (
+      !/^[a-z0-9-]{1,64}$/.test(bucket) || !name || name.length > 1024 ||
+      name.split("/").includes("..")
+    ) {
+      throw new Error("account_deletion_path_invalid");
+    }
+    // Второй замок на случай ошибки в SQL: чужая личная папка — стоп.
+    const owner = name.match(PERSONAL_PATH)?.[1];
+    if (!SHARED_BUCKETS.includes(bucket) && owner && owner !== userID) {
+      throw new Error("account_deletion_foreign_path");
+    }
+    groups.set(bucket, [...(groups.get(bucket) || []), name]);
+  }
+  return groups;
 }
 
 /**

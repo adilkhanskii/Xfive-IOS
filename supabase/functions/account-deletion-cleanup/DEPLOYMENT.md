@@ -1,45 +1,34 @@
-# Account deletion cleanup deployment
+# Файлы удалённых аккаунтов: выкладка
 
-Deploy and health-check this worker **before** applying
-`20260726224500_account_deletion_voice_cleanup.sql`. The migration changes the
-existing authenticated `delete_own_account()` RPC into a durable enqueue
-operation so old and new app versions use the same safe path.
+Аккаунт удаляется сразу (`delete_own_account()`), запись о нём ложится в
+`account_deletion_jobs`. Ночью, 02:00–02:55 Астана, `pg_cron` зовёт эту функцию.
+Она стирает файлы человека в Supabase Storage, его папки в Bunny Storage и ролики
+портфолио в Bunny Stream. Сбой хранилища оставляет запись в очереди.
 
-Required server-only environment:
+Секреты функции: `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`,
+`ACCOUNT_DELETION_CLEANUP_SECRET` (от 32 знаков), ключи Bunny — те же, что у
+генерации и видео портфолио.
 
-- `SUPABASE_URL`
-- `SUPABASE_SERVICE_ROLE_KEY`
-- `ACCOUNT_DELETION_CLEANUP_SECRET` (dedicated random value, at least 32 bytes)
+Порядок:
 
-Before applying the migration, store the **same** secret in Supabase Vault under
-the exact name `x5_account_deletion_cleanup_secret`. The migration fails closed
-when the Vault value is absent or too short, then installs the one-minute
-`x5-account-deletion-cleanup` scheduler. Never put the value itself in SQL or
-source control.
+1. Придумать секрет от 32 знаков, записать в секреты функций как
+   `ACCOUNT_DELETION_CLEANUP_SECRET`. В код и SQL его не писать.
+2. `supabase functions deploy account-deletion-cleanup --no-verify-jwt`
+3. POST `/functions/v1/account-deletion-cleanup?health=1` с заголовком
+   `X-Account-Deletion-Secret` → `{"ok":true,"healthy":true}`.
+4. Применить `20261229090000_account_deletion_files.sql`. С этой минуты очередь
+   копится, но наружу ничего не уходит.
+5. Включение: тот же секрет в Vault под именем
+   `x5_account_deletion_cleanup_secret`.
+6. Проверка: удалить тестовый аккаунт с аватаром. Через 2 часа и ближайшую ночь
+   запись получает `completed`, аватар не открывается.
 
-Deploy with gateway JWT verification disabled:
+Выключить: убрать секрет из Vault. Откатить совсем:
+`supabase/rollback/20261229090000_account_deletion_files.rollback.sql`. Стёртые
+файлы откат не возвращает.
 
-```sh
-supabase functions deploy account-deletion-cleanup --no-verify-jwt
-```
+Застрявшие записи: `status = 'post_cleanup'` старше двух суток, причина в
+`last_error`.
 
-Release order is mandatory:
-
-1. Generate one random secret with at least 32 bytes of entropy.
-2. Set it as the Edge Function secret `ACCOUNT_DELETION_CLEANUP_SECRET`.
-3. Store the same value in Vault as `x5_account_deletion_cleanup_secret`.
-4. Deploy the worker, then POST
-   `/functions/v1/account-deletion-cleanup?health=1` with the dedicated header
-   and require `{"ok":true,"healthy":true}`. This check does not need the new
-   database RPCs, so it proves the route and Edge secret before migration.
-5. Apply `20260726224500_account_deletion_voice_cleanup.sql`.
-6. Confirm `x5-account-deletion-cleanup` is active and a test job advances from
-   `pending` to `post_cleanup`, then to `completed` after two empty passes.
-
-The worker removes exact object names through the Supabase Storage API. It never
-deletes `storage.objects` with SQL. It runs a pre-delete pass, deletes
-profile/auth data through the service-only finalizer, waits beyond the maximum
-in-flight function window, then requires two empty post-delete passes before
-marking the tombstone complete. When there is no account job, the same scheduled
-worker removes only deterministic private MP3 paths belonging to voice ledger
-rows that were safely refunded after their four-hour delivery window expired.
+`20260726224500_account_deletion_voice_cleanup.sql` не применять: её заменяет
+`20261229090000`.
