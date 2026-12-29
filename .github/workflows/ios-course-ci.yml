@@ -57,6 +57,8 @@ on:
       - "supabase/tests/portfolio_private_media_contract_test.mjs"
       - "supabase/tests/chat_attachment_security_contract_test.mjs"
       - "supabase/tests/push_tokens_contract_test.mjs"
+      - "supabase/rollback/*app_store_ledger*.sql"
+      - "supabase/tests/*app_store_ledger*"
       - "supabase/migrations/**apple*store*.sql"
       - "supabase/migrations/**/*store*.sql"
       - "supabase/migrations/**/*video*.sql"
@@ -350,6 +352,7 @@ jobs:
             supabase/tests/startup_chat_backend_contract_test.mjs \
             supabase/tests/startup_chat_rate_limit_contract_test.mjs \
             supabase/tests/fruit_story_backend_contract_test.mjs \
+            supabase/tests/app_store_ledger_account_deletion_contract_test.mjs \
             supabase/functions/_shared/generation-storage.test.mjs \
             supabase/functions/_shared/generation-storage-migration.test.mjs \
             supabase/functions/_shared/voice-sleep.test.mjs \
